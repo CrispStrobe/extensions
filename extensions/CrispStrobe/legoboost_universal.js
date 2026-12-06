@@ -1030,6 +1030,7 @@
     constructor() {
       this._connected = false;
       this._onMessageCallback = null;
+      this._onDisconnectCallback = null;
     }
 
     // eslint-disable-next-line require-await
@@ -1053,6 +1054,10 @@
 
     onMessage(callback) {
       this._onMessageCallback = callback;
+    }
+
+    onDisconnect(callback) {
+      this._onDisconnectCallback = callback;
     }
   }
 
@@ -1082,9 +1087,12 @@
 
         logger.info(`Device selected: ${this._device.name || "Unknown"}`);
 
-        this._device.addEventListener("gattserverdisconnected", () => {
-          logger.warn("Device disconnected");
+        const device = this._device;
+        device.addEventListener("gattserverdisconnected", () => {
+          if (this._device !== device) return;
+          logger.info("Device disconnected");
           this._connected = false;
+          this._onDisconnectCallback?.();
         });
 
         logger.info("Connecting to GATT server...");
@@ -1276,13 +1284,14 @@
             }
           };
 
-          this._ws.onclose = () => {
+          this._ws.onclose = (event) => {
             // A refused endpoint closes right after it errors, by which point
             // the next one is already the live socket. Without this guard that
             // close is reported as the connection being lost.
             if (this._ws !== ws) return;
-            logger.warn("WebSocket closed");
-            this._connected = false;
+            this._retireSocket();
+            this._onDisconnectCallback?.();
+            if (!event?.wasClean) logger.warn("WebSocket closed");
           };
         });
       } catch (error) {
@@ -1329,13 +1338,18 @@
 
     disconnect() {
       logger.info("Disconnecting Scratch Link...");
-      if (this._ws) {
-        this._ws.close();
-        this._ws = null;
-      }
-      this._connected = false;
-      this._requests.clear();
+      const ws = this._ws;
+      this._retireSocket();
+      ws?.close();
       logger.info("✓ Scratch Link disconnected");
+    }
+
+    _retireSocket() {
+      this._ws = null;
+      this._connected = false;
+      const error = new Error("Scratch Link socket closed");
+      for (const request of this._requests.values()) request.reject(error);
+      this._requests.clear();
     }
 
     async send(characteristic, data) {
@@ -1540,6 +1554,7 @@
       this._sensors = {};
       this._rateLimiter = new RateLimiter(BoostBLE.sendRateMax);
       this._pingIntervalId = null;
+      this._linkGeneration = 0;
 
       // Hub status
       this.hubStatus = {
@@ -1560,6 +1575,7 @@
 
       // Set up message handler
       this._connection.onMessage((data) => this._onMessage(data));
+      this._connection.onDisconnect(() => this._clearLinkWork());
 
       logger.info("Boost Peripheral initialized");
     }
@@ -1624,15 +1640,18 @@
       }
     }
 
-    async disconnect() {
-      logger.info("Disconnecting Boost Peripheral...");
-
+    _clearLinkWork() {
+      this._linkGeneration += 1;
       if (this._pingIntervalId) {
         clearInterval(this._pingIntervalId);
         this._pingIntervalId = null;
       }
-
       this._rateLimiter.clear();
+    }
+
+    async disconnect() {
+      logger.info("Disconnecting Boost Peripheral...");
+      this._clearLinkWork();
       await this._connection.disconnect();
 
       this._motors = {};
@@ -1705,6 +1724,15 @@
       // the motor after it.
       const isOutput = data[2] === BoostMessage.OUTPUT;
       const key = isOutput ? `${data[3]}:${data[5]}` : null;
+      const generation = this._linkGeneration;
+      const watch = (pending) => {
+        pending.catch((error) => {
+          if (generation === this._linkGeneration && this.isConnected()) {
+            logger.error("Command send failed:", error);
+          }
+        });
+        return pending;
+      };
 
       if (!useLimiter) {
         if (isOutput) {
@@ -1717,11 +1745,15 @@
           );
         }
         this._rateLimiter.noteSent();
-        return this._connection.send(characteristic, data);
+        return watch(this._connection.send(characteristic, data));
       }
 
-      return this._rateLimiter.enqueue(key, () =>
-        this._connection.send(characteristic, data)
+      return watch(
+        this._rateLimiter.enqueue(key, () => {
+          if (generation === this._linkGeneration) {
+            return this._connection.send(characteristic, data);
+          }
+        })
       );
     }
 
@@ -1767,6 +1799,7 @@
     }
 
     _requestHubPropertyValue(property) {
+      if (!this.isConnected()) return;
       logger.debug(`Requesting hub property: ${property}`);
 
       const cmd = [
@@ -1781,6 +1814,7 @@
     }
 
     _enableHubPropertyReports(property) {
+      if (!this.isConnected()) return;
       logger.debug(`Enabling reports for hub property: ${property}`);
 
       const cmd = [
@@ -1795,6 +1829,7 @@
     }
 
     _enableAlertReports(alert) {
+      if (!this.isConnected()) return;
       logger.debug(`Enabling reports for alert: ${alert}`);
 
       const cmd = [

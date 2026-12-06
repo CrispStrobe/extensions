@@ -141,6 +141,12 @@ function setup(source, { devices, fwVersion = 0x10000224, systemType = 0x80 }) {
             if (!handlers.has(event)) handlers.set(event, []);
             handlers.get(event).push(fn);
           },
+          removeListener(event, fn) {
+            handlers.set(
+              event,
+              (handlers.get(event) || []).filter((handler) => handler !== fn)
+            );
+          },
           emit: quiet,
           registerPeripheralExtension: quiet,
         },
@@ -162,6 +168,9 @@ function setup(source, { devices, fwVersion = 0x10000224, systemType = 0x80 }) {
     emit(event) {
       for (const fn of handlers.get(event) || []) fn();
     },
+    listenerCount(event) {
+      return handlers.get(event)?.length || 0;
+    },
     get socket() {
       return socket;
     },
@@ -180,6 +189,52 @@ async function connect(f) {
   await f.extension.connect();
   await wait(100);
 }
+
+test("poweredup: reconnect replaces the stop listener and disconnect removes it", async (t) => {
+  const f = setup(PUP, { devices: [] });
+  t.after(() => f.extension.disconnect());
+  const event = "PROJECT_STOP_ALL";
+  assert.equal(f.listenerCount(event), 0);
+  await connect(f);
+  assert.equal(f.listenerCount(event), 1);
+  f.socket.close();
+  assert.equal(f.listenerCount(event), 0);
+  await connect(f);
+  assert.equal(f.listenerCount(event), 1);
+  await f.extension.disconnect();
+  assert.equal(f.listenerCount(event), 0);
+});
+
+test("boost: link loss retires polling and queued writes", async (t) => {
+  const f = setup(BOOST, { devices: [] });
+  t.after(() => f.extension.disconnect());
+  await connect(f);
+  const hub = f.extension._peripheral;
+  assert.ok(hub._pingIntervalId);
+  const count = f.writes.length;
+  hub._rateLimiter.noteSent();
+  const queued = hub.send("characteristic", Uint8Array.of(5, 0, 1, 5, 5));
+  f.socket.close();
+  await queued;
+  assert.equal(hub._pingIntervalId, null);
+  assert.equal(hub._rateLimiter._queue.length, 0);
+  assert.equal(f.writes.length, count);
+  assert.deepEqual(f.errors, []);
+});
+
+test("boost: genuine write failures still reject and are reported", async (t) => {
+  const f = setup(BOOST, { devices: [] });
+  t.after(() => f.extension.disconnect());
+  await connect(f);
+  const hub = f.extension._peripheral;
+  const failure = new Error("write failed");
+  hub._connection.send = () => Promise.reject(failure);
+  await assert.rejects(
+    hub.send("characteristic", Uint8Array.of(5, 0, 1, 5, 5), false),
+    (error) => error === failure
+  );
+  assert.ok(f.errors.some((entry) => entry.includes(failure)));
+});
 
 // Move Hub internal motors (IO type 0x27) on firmware 1.0.00.0223's ports.
 const MOVE_HUB_OLD = [
@@ -444,6 +499,22 @@ test("poweredup: immediate sends retain their original promise and rejection ide
     f.errors.some((args) => args.includes(failure)),
     "the failed send is reported"
   );
+});
+
+test("poweredup: canceled route writes still reject without reporting a send failure", async (t) => {
+  const f = setup(PUP, { devices: [] });
+  t.after(() => f.extension.disconnect());
+  await connect(f);
+  const hub = f.extension._hub;
+  const canceled = Object.assign(new Error("route closed"), {
+    name: "AbortError",
+  });
+  const pending = Promise.reject(canceled);
+  hub._connection.send = () => pending;
+  const returned = hub.send("characteristic", Uint8Array.of(3, 0, 1), false);
+  assert.equal(returned, pending);
+  await assert.rejects(returned, (error) => error === canceled);
+  assert.deepEqual(f.errors, []);
 });
 
 test("poweredup: successful sends retain promise identity and add no failure report", async (t) => {

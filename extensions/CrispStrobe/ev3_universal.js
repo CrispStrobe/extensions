@@ -525,13 +525,14 @@
 
   // SCRATCH LINK BACKEND (Bluetooth)
   class ScratchLinkBackend extends JSONRPC {
-    constructor(runtime, extensionId, onConnect, onMessage) {
+    constructor(runtime, extensionId, onConnect, onMessage, onDisconnect) {
       super();
       log.debug("ScratchLinkBackend: Initializing");
       this._runtime = runtime;
       this._extensionId = extensionId;
       this._onConnect = onConnect;
       this._onMessage = onMessage;
+      this._onDisconnect = onDisconnect;
       this._connected = false;
 
       this._socket = this._runtime.getScratchLinkSocket("BT");
@@ -601,6 +602,7 @@
     _onClose() {
       log.info("ScratchLinkBackend: Connection closed");
       this._connected = false;
+      this._onDisconnect(this);
     }
 
     _onError(e) {
@@ -3160,7 +3162,8 @@
           this.runtime,
           "legoev3",
           () => this._onConnect(),
-          (data) => this._onMessage(data)
+          (data) => this._onMessage(data),
+          (backend) => this._retireBackend(backend)
         );
         this.backend.connect();
         return true;
@@ -3288,7 +3291,8 @@
             this.runtime,
             "legoev3",
             () => this._onConnect(),
-            (data) => this._onMessage(data)
+            (data) => this._onMessage(data),
+            (backend) => this._retireBackend(backend)
           );
           this.backend.connect();
           // ScratchLinkBackend.connect() is fire-and-forget, so the only
@@ -3320,9 +3324,17 @@
 
     async disconnect() {
       log.info("EV3Peripheral: Disconnecting");
-      if (this.backend) {
-        await this.backend.disconnect();
-        this.backend = null;
+      const backend = this.backend;
+      this._retireBackend(backend);
+      await backend?.disconnect();
+    }
+
+    _retireBackend(backend) {
+      if (this.backend !== backend) return;
+      this.backend = null;
+      this.readBuffer = new Uint8Array(0);
+      for (const count of this.pendingRequests.keys()) {
+        this._settleRequest(count, null);
       }
     }
 
@@ -3360,16 +3372,21 @@
       if (packet.length < 3) return;
       const count = packet[0] | (packet[1] << 8);
       const type = packet[2];
-      if (this.pendingRequests.has(count)) {
-        const { resolve } = this.pendingRequests.get(count);
-        if (type === 0x02 || type === 0x04) {
-          resolve(packet.slice(3));
-        }
-        this.pendingRequests.delete(count);
+      if (type === 0x02 || type === 0x04) {
+        this._settleRequest(count, packet.slice(3));
       }
     }
 
+    _settleRequest(count, reply) {
+      const request = this.pendingRequests.get(count);
+      if (!request) return;
+      this.pendingRequests.delete(count);
+      clearTimeout(request.timer);
+      request.resolve(reply);
+    }
+
     async sendDirect(opcodes, globalAlloc = 0, localAlloc = 0, reply = false) {
+      const backend = this.backend;
       if (!this.isConnected()) {
         log.warn("EV3Peripheral: Not connected, cannot send");
         return null;
@@ -3404,19 +3421,30 @@
       let promise = null;
       if (reply) {
         promise = new Promise((resolve) => {
-          this.pendingRequests.set(count, { resolve });
-          setTimeout(() => {
-            if (this.pendingRequests.has(count)) {
-              log.warn("EV3Peripheral: Request timeout", count);
-              this.pendingRequests.delete(count);
-              resolve(null);
-            }
+          const timer = setTimeout(() => {
+            log.warn("EV3Peripheral: Request timeout", count);
+            this._settleRequest(count, null);
           }, 1000);
+          this.pendingRequests.set(count, { resolve, timer });
         });
       }
 
-      await this.backend.send(packet);
-      return promise;
+      const send = async () => {
+        try {
+          await backend.send(packet);
+        } catch (error) {
+          if (backend !== this.backend) return null;
+          throw error;
+        }
+        return promise;
+      };
+      try {
+        // A retired route may never acknowledge its write. A pending
+        // reporter still needs to finish when the request is cancelled.
+        return await (promise ? Promise.race([send(), promise]) : send());
+      } finally {
+        this._settleRequest(count, null);
+      }
     }
 
     playTone(freq, ms) {
@@ -3484,6 +3512,8 @@
     }
 
     async getSensor(port, type, mode) {
+      if (!this.isConnected()) return 0;
+      const backend = this.backend;
       log.debug("EV3Peripheral: Get sensor", port, "type", type, "mode", mode);
       const cmd = [
         OP.INPUT_DEVICE,
@@ -3496,6 +3526,7 @@
         ...GV0(0),
       ];
       const reply = await this.sendDirect(cmd, 4, 0, true);
+      if (backend !== this.backend) return 0;
       if (reply) {
         const view = new DataView(
           reply.buffer,
