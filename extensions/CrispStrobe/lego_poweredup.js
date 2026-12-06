@@ -1365,6 +1365,7 @@
     constructor() {
       this._connected = false;
       this._onMessageCallback = null;
+      this._onDisconnectCallback = null;
     }
 
     // eslint-disable-next-line require-await
@@ -1388,6 +1389,10 @@
 
     onMessage(callback) {
       this._onMessageCallback = callback;
+    }
+
+    onDisconnect(callback) {
+      this._onDisconnectCallback = callback;
     }
   }
 
@@ -1417,9 +1422,12 @@
 
         logger.info(`Device selected: ${this._device.name || "Unknown"}`);
 
-        this._device.addEventListener("gattserverdisconnected", () => {
-          logger.warn("Device disconnected");
+        const device = this._device;
+        device.addEventListener("gattserverdisconnected", () => {
+          if (this._device !== device) return;
+          logger.info("Device disconnected");
           this._connected = false;
+          this._onDisconnectCallback?.();
         });
 
         logger.info("Connecting to GATT server...");
@@ -1654,13 +1662,15 @@
             }
           };
 
-          this._ws.onclose = () => {
+          this._ws.onclose = (event) => {
             // A refused endpoint closes right after it errors, by which point
             // the next one is already the live socket. Without this guard that
             // close is reported as the connection being lost.
             if (this._ws !== ws) return;
-            logger.warn("WebSocket closed");
             this._connected = false;
+            this._onDisconnectCallback?.();
+            if (event?.wasClean) return;
+            logger.warn("WebSocket closed");
 
             if (this._runtime) {
               this._runtime.emit(
@@ -1909,11 +1919,13 @@
       this._runtime = runtime;
       this._extensionId = extensionId;
 
+      this._onProjectStop = null;
+      this._connectionGeneration = 0;
+
       // Only register if runtime is available
       if (this._runtime) {
         try {
           this._runtime.registerPeripheralExtension(extensionId, this);
-          this._runtime.on("PROJECT_STOP_ALL", this.stopAll.bind(this));
           logger.info("Registered as peripheral extension");
         } catch (error) {
           logger.warn("Could not register peripheral extension:", error);
@@ -1968,6 +1980,7 @@
 
       // Set up message handler
       this._connection.onMessage((data) => this._onMessage(data));
+      this._connection.onDisconnect(() => this._unwatchProjectStop());
 
       logger.info("Powered Up Hub initialized");
     }
@@ -1981,7 +1994,11 @@
           this._connection = new ScratchLinkAdapter();
           this._connection.onMessage((data) => this._onMessage(data));
         }
-        return this._connection.connect();
+        const generation = this._connectionGeneration;
+        return this._connection.connect().then((connected) => {
+          this._watchProjectStop(generation);
+          return connected;
+        });
       }
     }
 
@@ -2020,10 +2037,24 @@
       });
     }
 
+    _watchProjectStop(generation) {
+      if (
+        !this._runtime ||
+        this._onProjectStop ||
+        generation !== this._connectionGeneration ||
+        !this.isConnected()
+      )
+        return;
+      this._onProjectStop = this.stopAll.bind(this);
+      this._runtime.on("PROJECT_STOP_ALL", this._onProjectStop);
+    }
+
     async connect() {
       logger.info("Connecting Powered Up Hub...");
+      const generation = this._connectionGeneration;
       await this._connection.connect();
       await this._initialize();
+      this._watchProjectStop(generation);
       logger.info("✓ Powered Up Hub connected and initialized");
     }
 
@@ -2085,13 +2116,21 @@
       }
     }
 
-    async disconnect() {
-      logger.info("Disconnecting Powered Up Hub...");
-
+    _unwatchProjectStop() {
+      this._connectionGeneration += 1;
+      if (this._onProjectStop) {
+        this._runtime.removeListener?.("PROJECT_STOP_ALL", this._onProjectStop);
+        this._onProjectStop = null;
+      }
       if (this._pingIntervalId) {
         clearInterval(this._pingIntervalId);
         this._pingIntervalId = null;
       }
+    }
+
+    async disconnect() {
+      logger.info("Disconnecting Powered Up Hub...");
+      this._unwatchProjectStop();
 
       this._rateLimiter.clear();
       await this._connection.disconnect();
@@ -2196,7 +2235,11 @@
       // Motor commands and PROJECT_STOP_ALL can intentionally fire and forget.
       // Report their write failures without replacing the rejecting promise
       // that an awaiting caller receives.
-      pending.catch((error) => logger.error("Command send failed:", error));
+      pending.catch((error) => {
+        if (error?.name !== "AbortError") {
+          logger.error("Command send failed:", error);
+        }
+      });
       return pending;
     }
 
@@ -3340,17 +3383,15 @@
     async connect() {
       logger.group("=== CONNECT ===");
       try {
-        if (this._hub && this._hub.isConnected()) {
-          // Same silent early return the Boost extension had: switching
-          // transport while connected returned HERE, logging only to a
-          // console no phone displays, so the block looked unwired.
-          if (this._hub._connectionType === this._connectionType) {
+        if (this._hub) {
+          if (
+            this._hub.isConnected() &&
+            this._hub._connectionType === this._connectionType
+          ) {
             logger.warn("Already connected");
             return;
           }
-          logger.info(
-            `Switching connection from ${this._hub._connectionType} to ${this._connectionType}`
-          );
+          logger.info("Retiring the previous hub before reconnecting");
           try {
             await this._hub.disconnect();
           } catch (e) {
