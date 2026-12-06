@@ -506,7 +506,9 @@ test("poweredup: canceled route writes still reject without reporting a send fai
   t.after(() => f.extension.disconnect());
   await connect(f);
   const hub = f.extension._hub;
-  const canceled = Object.assign(new Error("route closed"), { name: "AbortError" });
+  const canceled = Object.assign(new Error("route closed"), {
+    name: "AbortError",
+  });
   const pending = Promise.reject(canceled);
   hub._connection.send = () => pending;
   const returned = hub.send("characteristic", Uint8Array.of(3, 0, 1), false);
