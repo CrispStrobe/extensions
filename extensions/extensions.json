@@ -26,6 +26,7 @@
   "CrispStrobe/ev3_universal",
   "CrispStrobe/ev3_direct",
   "CrispStrobe/circuitcubes",
+  "CrispStrobe/powerfunctions",
 
   "CrispStrobe/arrays",
   "CrispStrobe/circuit",

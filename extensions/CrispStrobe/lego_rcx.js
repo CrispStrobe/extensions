@@ -88,6 +88,11 @@
       clearMessage: "clear IR message",
       dirForward: "forward",
       dirReverse: "reverse",
+      bridgeLabel: "ESP32 IR Bridge (BLE)",
+      connectBridge: "connect ESP32 IR bridge",
+      disconnectBridge: "disconnect ESP32 IR bridge",
+      isBridgeConnected: "ESP32 IR bridge connected?",
+      pingBrick: "ping RCX over IR",
     },
 
     de: {
@@ -129,6 +134,11 @@
       clearMessage: "lösche IR-Nachricht",
       dirForward: "vorwärts",
       dirReverse: "rückwärts",
+      bridgeLabel: "ESP32 IR-Bridge (BLE)",
+      connectBridge: "ESP32 IR-Bridge verbinden",
+      disconnectBridge: "ESP32 IR-Bridge trennen",
+      isBridgeConnected: "ESP32 IR-Bridge verbunden?",
+      pingBrick: "RCX über IR anpingen",
     },
   };
 
@@ -562,6 +572,418 @@
   }
 
   // ==========================================================================
+  // BRICKWRIGHT ESP32 BLE IR BRIDGE (38 kHz RCX IR over NUS GATT)
+  // ==========================================================================
+  // Unified Brickwright ESP32 BLE Bridge GATT profile. Bridges CoreBluetooth /
+  // Web Bluetooth directly to a 38 kHz IR LED + TSOP4138 transceiver running
+  // RCX 2400-8-O-1 framing (`55 FF 00 op ~op d0 ~d0 ... ck ~ck`).
+
+  const BW_RCX_ESP32_GATT = {
+    SERVICE_UUID: "6e400001-b5a3-f393-e0a9-e50e24dcca9e",
+    RX_UUID: "6e400002-b5a3-f393-e0a9-e50e24dcca9e",
+    TX_UUID: "6e400003-b5a3-f393-e0a9-e50e24dcca9e",
+    CTRL_UUID: "6e400004-b5a3-f393-e0a9-e50e24dcca9e",
+    CTRL_GET_STATUS: 0x01,
+    CTRL_RESET: 0x04,
+    CTRL_SET_OPTIONS: 0x05,
+    OPT_RCX_ECHO_SUPPRESS: 0x01,
+    OPT_RCX_BAUD_4800: 0x02,
+    DEFAULT_ATT_MTU: 23,
+  };
+
+  const RCX_OPCODE = {
+    ALIVE: 0x10,
+    GET_VALUE: 0x12,
+    SET_MOTOR_POWER: 0x13,
+    SET_MOTOR_ON_OFF: 0x21,
+    PLAY_TONE: 0x23,
+    PLAY_SOUND: 0x51,
+    SET_MOTOR_DIR: 0xe1,
+    SET_MESSAGE: 0xf7,
+  };
+
+  const RCX_SOUND_INDEX = {
+    click: 0,
+    beep: 1,
+    down: 2,
+    up: 3,
+    low_beep: 4,
+    fast_up: 5,
+  };
+
+  function portsToRcxMask(ports) {
+    const s = String(ports || "A").toUpperCase();
+    let mask = 0;
+    if (s.includes("A")) mask |= 0x01;
+    if (s.includes("B")) mask |= 0x02;
+    if (s.includes("C")) mask |= 0x04;
+    return mask || 0x01;
+  }
+
+  /**
+   * Encode an RCX opcode + parameter bytes into a 38 kHz IR wire frame:
+   *   0x55 0xFF 0x00  op ~op  d0 ~d0 ... dn ~dn  ck ~ck
+   * where ck = (op + d0 + ... + dn) & 0xFF.
+   */
+  function encodeRcxFrame(payload) {
+    const src =
+      payload instanceof Uint8Array ? payload : new Uint8Array(payload);
+    if (src.length === 0) {
+      throw new Error("RCX frame payload must not be empty");
+    }
+    const out = new Uint8Array(3 + (src.length + 1) * 2);
+    out[0] = 0x55;
+    out[1] = 0xff;
+    out[2] = 0x00;
+    let sum = 0;
+    let pos = 3;
+    for (let i = 0; i < src.length; i++) {
+      const b = src[i] & 0xff;
+      sum = (sum + b) & 0xff;
+      out[pos++] = b;
+      out[pos++] = ~b & 0xff;
+    }
+    out[pos++] = sum;
+    out[pos++] = ~sum & 0xff;
+    return out;
+  }
+
+  /**
+   * Decode and validate an RCX IR wire frame (`55 FF 00 ...`).
+   * Verifies every complement pair (`b + ~b === 0xFF`) and trailing checksum.
+   */
+  function decodeRcxFrame(wire) {
+    const bytes = wire instanceof Uint8Array ? wire : new Uint8Array(wire);
+    if (bytes.length < 7 || (bytes.length - 3) % 2 !== 0) {
+      return { ok: false, error: "bad length" };
+    }
+    if (bytes[0] !== 0x55 || bytes[1] !== 0xff || bytes[2] !== 0x00) {
+      return { ok: false, error: "bad header" };
+    }
+    const pairCount = (bytes.length - 3) / 2;
+    const payloadLen = pairCount - 1;
+    const payload = new Uint8Array(payloadLen);
+    let sum = 0;
+    for (let i = 0; i < payloadLen; i++) {
+      const b = bytes[3 + i * 2];
+      const inv = bytes[3 + i * 2 + 1];
+      if (((b + inv) & 0xff) !== 0xff) {
+        return { ok: false, error: "bad complement" };
+      }
+      payload[i] = b;
+      sum = (sum + b) & 0xff;
+    }
+    const ck = bytes[bytes.length - 2];
+    const ckInv = bytes[bytes.length - 1];
+    if (((ck + ckInv) & 0xff) !== 0xff) {
+      return { ok: false, error: "bad checksum complement" };
+    }
+    if (ck !== sum) {
+      return { ok: false, error: "bad checksum" };
+    }
+    return { ok: true, payload };
+  }
+
+  function decodeRcxEsp32StatusTLV(bytes) {
+    const view =
+      bytes instanceof DataView
+        ? bytes
+        : new DataView(
+            bytes.buffer,
+            bytes.byteOffset || 0,
+            bytes.byteLength || bytes.length
+          );
+    if (view.byteLength < 12) return null;
+    return {
+      version: view.getUint8(0),
+      mode: view.getUint8(1),
+      linkState: view.getUint8(2),
+      rssi: view.getInt8(3),
+      attMtu: view.getUint16(4, true),
+      txFrames: view.getUint16(6, true),
+      rxFrames: view.getUint16(8, true),
+      errCount: view.getUint16(10, true),
+    };
+  }
+
+  function chunkRcxBytesForBle(
+    data,
+    attMtu = BW_RCX_ESP32_GATT.DEFAULT_ATT_MTU
+  ) {
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    const maxChunk = Math.max(
+      20,
+      (attMtu || BW_RCX_ESP32_GATT.DEFAULT_ATT_MTU) - 3
+    );
+    const chunks = [];
+    for (let offset = 0; offset < bytes.length; offset += maxChunk) {
+      chunks.push(bytes.slice(offset, offset + maxChunk));
+    }
+    return chunks;
+  }
+
+  const RCX_ESP32_BRIDGE_PROTOCOL = {
+    ...BW_RCX_ESP32_GATT,
+    RCX_OPCODE,
+    portsToRcxMask,
+    encodeRcxFrame,
+    decodeRcxFrame,
+    decodeStatusTLV: decodeRcxEsp32StatusTLV,
+    chunkBytes: chunkRcxBytesForBle,
+  };
+
+  class RCXESP32BLEBridge {
+    constructor() {
+      this.device = null;
+      this.server = null;
+      this.rxChar = null;
+      this.txChar = null;
+      this.ctrlChar = null;
+      this.connected = false;
+      this.attMtu = BW_RCX_ESP32_GATT.DEFAULT_ATT_MTU;
+      this.lastStatus = null;
+      this._toggle = false;
+      this._rxBuf = new Uint8Array(0);
+      this._pending = null;
+      this._writeQueue = Promise.resolve();
+      this._boundTxHandler = (e) => this._handleTxNotify(e);
+      this._boundCtrlHandler = (e) => this._handleCtrlNotify(e);
+      this._boundDisconnectHandler = () => this._handleDisconnect();
+    }
+
+    async connect(options = null) {
+      if (options && options.device) {
+        this.device = options.device;
+      } else {
+        if (typeof navigator === "undefined" || !navigator.bluetooth) {
+          throw new Error("Web Bluetooth is not available in this environment");
+        }
+        this.device = await navigator.bluetooth.requestDevice({
+          filters: [
+            { services: [BW_RCX_ESP32_GATT.SERVICE_UUID] },
+            { namePrefix: "BW-RCX-" },
+          ],
+          optionalServices: [BW_RCX_ESP32_GATT.SERVICE_UUID],
+        });
+      }
+
+      if (this.device.addEventListener) {
+        this.device.addEventListener(
+          "gattserverdisconnected",
+          this._boundDisconnectHandler
+        );
+      }
+      this.server = await this.device.gatt.connect();
+      const service = await this.server.getPrimaryService(
+        BW_RCX_ESP32_GATT.SERVICE_UUID
+      );
+      this.rxChar = await service.getCharacteristic(BW_RCX_ESP32_GATT.RX_UUID);
+      this.txChar = await service.getCharacteristic(BW_RCX_ESP32_GATT.TX_UUID);
+      try {
+        this.ctrlChar = await service.getCharacteristic(
+          BW_RCX_ESP32_GATT.CTRL_UUID
+        );
+      } catch (e) {
+        this.ctrlChar = null;
+      }
+
+      if (this.txChar.addEventListener) {
+        this.txChar.addEventListener(
+          "characteristicvaluechanged",
+          this._boundTxHandler
+        );
+      }
+      if (this.txChar.startNotifications) {
+        await this.txChar.startNotifications();
+      }
+      if (this.ctrlChar) {
+        if (this.ctrlChar.addEventListener) {
+          this.ctrlChar.addEventListener(
+            "characteristicvaluechanged",
+            this._boundCtrlHandler
+          );
+        }
+        if (this.ctrlChar.startNotifications) {
+          await this.ctrlChar.startNotifications().catch(() => {});
+        }
+        if (this.ctrlChar.readValue) {
+          const view = await this.ctrlChar.readValue().catch(() => null);
+          if (view) this._ingestStatus(view);
+        }
+        // Enable half-duplex 38 kHz IR echo suppression on the ESP32 bridge
+        await this._writeChar(
+          this.ctrlChar,
+          new Uint8Array([
+            BW_RCX_ESP32_GATT.CTRL_SET_OPTIONS,
+            BW_RCX_ESP32_GATT.OPT_RCX_ECHO_SUPPRESS,
+          ])
+        );
+      }
+
+      this.connected = true;
+      this._rxBuf = new Uint8Array(0);
+      return true;
+    }
+
+    _ingestStatus(value) {
+      const parsed = decodeRcxEsp32StatusTLV(value);
+      if (!parsed) return;
+      this.lastStatus = parsed;
+      if (parsed.attMtu >= BW_RCX_ESP32_GATT.DEFAULT_ATT_MTU) {
+        this.attMtu = parsed.attMtu;
+      }
+    }
+
+    _handleTxNotify(event) {
+      const val = event && event.target && event.target.value;
+      if (!val) return;
+      const bytes = new Uint8Array(
+        val.buffer,
+        val.byteOffset || 0,
+        val.byteLength
+      );
+      if (bytes.length === 0) return;
+
+      const combined = new Uint8Array(this._rxBuf.length + bytes.length);
+      combined.set(this._rxBuf);
+      combined.set(bytes, this._rxBuf.length);
+      this._rxBuf = combined;
+
+      // Locate 0x55 0xFF 0x00 header and try to decode a complete RCX reply
+      for (let start = 0; start + 7 <= this._rxBuf.length; start++) {
+        if (
+          this._rxBuf[start] === 0x55 &&
+          this._rxBuf[start + 1] === 0xff &&
+          this._rxBuf[start + 2] === 0x00
+        ) {
+          const candidate = this._rxBuf.slice(start);
+          const decoded = decodeRcxFrame(candidate);
+          if (decoded.ok) {
+            this._rxBuf = new Uint8Array(0);
+            if (this._pending) {
+              const p = this._pending;
+              this._pending = null;
+              clearTimeout(p.timer);
+              p.resolve(decoded.payload);
+            }
+            return;
+          }
+        }
+      }
+    }
+
+    _handleCtrlNotify(event) {
+      const val = event && event.target && event.target.value;
+      if (val) this._ingestStatus(val);
+    }
+
+    _handleDisconnect() {
+      this.connected = false;
+      if (this._pending) {
+        clearTimeout(this._pending.timer);
+        this._pending.reject(new Error("ESP32 IR bridge disconnected"));
+        this._pending = null;
+      }
+    }
+
+    async _writeChar(char, bytes) {
+      if (!char) return;
+      if (typeof char.writeValueWithoutResponse === "function") {
+        await char.writeValueWithoutResponse(bytes);
+      } else if (typeof char.writeValue === "function") {
+        await char.writeValue(bytes);
+      }
+    }
+
+    async sendCommand(
+      opcode,
+      params = [],
+      expectReply = false,
+      timeoutMs = 1500
+    ) {
+      if (!this.connected || !this.rxChar) return null;
+      const opWithToggle = (opcode & 0xf7) | (this._toggle ? 0x08 : 0x00);
+      this._toggle = !this._toggle;
+      const frame = encodeRcxFrame([opWithToggle, ...params]);
+      const chunks = chunkRcxBytesForBle(frame, this.attMtu);
+
+      const enqueueWrite = () => {
+        this._writeQueue = this._writeQueue.then(async () => {
+          for (const chunk of chunks) {
+            if (!this.connected || !this.rxChar) break;
+            await this._writeChar(this.rxChar, chunk);
+          }
+        });
+        return this._writeQueue;
+      };
+
+      if (!expectReply) {
+        await enqueueWrite();
+        return null;
+      }
+
+      const replyPromise = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          if (this._pending && this._pending.resolve === resolve) {
+            this._pending = null;
+          }
+          reject(new Error("RCX IR reply timeout"));
+        }, timeoutMs);
+        this._pending = { resolve, reject, timer };
+      });
+      await enqueueWrite();
+      return await replyPromise;
+    }
+
+    async ping() {
+      const reply = await this.sendCommand(RCX_OPCODE.ALIVE, [], true);
+      return Boolean(reply && reply.length >= 1 && (reply[0] & 0xf7) === 0xe7);
+    }
+
+    disconnect() {
+      this.connected = false;
+      if (this._pending) {
+        clearTimeout(this._pending.timer);
+        this._pending.reject(new Error("Disconnected"));
+        this._pending = null;
+      }
+      if (this.txChar && this.txChar.removeEventListener) {
+        this.txChar.removeEventListener(
+          "characteristicvaluechanged",
+          this._boundTxHandler
+        );
+      }
+      if (this.ctrlChar && this.ctrlChar.removeEventListener) {
+        this.ctrlChar.removeEventListener(
+          "characteristicvaluechanged",
+          this._boundCtrlHandler
+        );
+      }
+      if (this.device && this.device.removeEventListener) {
+        this.device.removeEventListener(
+          "gattserverdisconnected",
+          this._boundDisconnectHandler
+        );
+      }
+      if (this.device && this.device.gatt && this.device.gatt.connected) {
+        try {
+          this.device.gatt.disconnect();
+        } catch (e) {}
+      }
+      this._rxBuf = new Uint8Array(0);
+      this.rxChar = null;
+      this.txChar = null;
+      this.ctrlChar = null;
+      this.server = null;
+      this.device = null;
+    }
+
+    isConnected() {
+      return this.connected;
+    }
+  }
+
+  // ==========================================================================
   // EXTENSION
   // ==========================================================================
 
@@ -569,6 +991,7 @@
     constructor(runtime) {
       this.runtime = runtime || (Scratch.vm && Scratch.vm.runtime) || null;
       this.transpiler = new NQCTranspiler();
+      this.bleBridge = new RCXESP32BLEBridge();
       this.lastCode = "";
       this.lastUnsupported = [];
       this.compilerUrl = DEFAULT_COMPILER_URL;
@@ -590,6 +1013,28 @@
         color2: "#A50023",
         color3: "#80001B",
         blocks: [
+          { blockType: Scratch.BlockType.LABEL, text: t("bridgeLabel") },
+          {
+            opcode: "connectBridge",
+            blockType: Scratch.BlockType.COMMAND,
+            text: t("connectBridge"),
+          },
+          {
+            opcode: "disconnectBridge",
+            blockType: Scratch.BlockType.COMMAND,
+            text: t("disconnectBridge"),
+          },
+          {
+            opcode: "isBridgeConnected",
+            blockType: Scratch.BlockType.BOOLEAN,
+            text: t("isBridgeConnected"),
+          },
+          {
+            opcode: "pingBrick",
+            blockType: Scratch.BlockType.BOOLEAN,
+            text: t("pingBrick"),
+          },
+
           { blockType: Scratch.BlockType.LABEL, text: t("programLabel") },
           {
             opcode: "transpile",
@@ -1179,31 +1624,125 @@
       this.save(this.lastCode, "program.nqc", "text/plain");
     }
 
+    // ---- ESP32 BLE IR Bridge live blocks ------------------------------------
+
+    async connectBridge(options) {
+      this.lastError_ = "";
+      try {
+        return await this.bleBridge.connect(
+          options && options.device ? options : null
+        );
+      } catch (error) {
+        this.lastError_ = `ESP32 IR bridge connect failed: ${error && error.message}`;
+        return false;
+      }
+    }
+
+    disconnectBridge() {
+      this.bleBridge.disconnect();
+    }
+
+    isBridgeConnected() {
+      return this.bleBridge.isConnected();
+    }
+
+    async pingBrick() {
+      if (!this.bleBridge.isConnected()) return false;
+      try {
+        return await this.bleBridge.ping();
+      } catch (error) {
+        this.lastError_ = `RCX ping failed: ${error && error.message}`;
+        return false;
+      }
+    }
+
     // ---- the RCX blocks -----------------------------------------------------
     //
-    // These exist to be TRANSPILED, and say so rather than pretending.
-    //
-    // There is no live connection: the RCX is reached only over infrared, and
-    // this extension deliberately does not implement that link (see the header).
-    // A block that silently did nothing would be indistinguishable from a
-    // program that ran and had no effect, which is the exact defect this
-    // codebase has spent a lot of effort removing from its LEGO extensions. So
-    // each one returns a neutral value and the palette's own copy — "generate
-    // NQC from this project" — is what tells you where the behaviour lives.
+    // These exist to be TRANSPILED, and also execute live over 38 kHz IR when
+    // connected to a Brickwright ESP32 BLE IR Bridge. Without a bridge they
+    // remain silent no-ops and return neutral values so transpilation projects
+    // never crash.
 
-    setPower() {}
-    motorOn() {}
+    async setPower(args) {
+      if (!this.bleBridge.isConnected()) return;
+      const mask = portsToRcxMask(args && args.PORTS);
+      const power = toPower(args ? args.POWER : 7);
+      // SET_MOTOR_POWER (0x13): [motorMask, source=2 (constant), power 0..7]
+      await this.bleBridge.sendCommand(RCX_OPCODE.SET_MOTOR_POWER, [
+        mask,
+        2,
+        power,
+      ]);
+    }
+
+    async motorOn(args) {
+      if (!this.bleBridge.isConnected()) return;
+      const mask = portsToRcxMask(args && args.PORTS);
+      const isRev = String(args && args.DIR) === "reverse";
+      await this.bleBridge.sendCommand(RCX_OPCODE.SET_MOTOR_DIR, [
+        (isRev ? 0x00 : 0x80) | mask,
+      ]);
+      await this.bleBridge.sendCommand(RCX_OPCODE.SET_MOTOR_ON_OFF, [
+        0x80 | mask,
+      ]);
+    }
+
     motorOnFor() {}
-    motorOff() {}
-    motorFloat() {}
+
+    async motorOff(args) {
+      if (!this.bleBridge.isConnected()) return;
+      const mask = portsToRcxMask(args && args.PORTS);
+      await this.bleBridge.sendCommand(RCX_OPCODE.SET_MOTOR_ON_OFF, [
+        0x40 | mask,
+      ]);
+    }
+
+    async motorFloat(args) {
+      if (!this.bleBridge.isConnected()) return;
+      const mask = portsToRcxMask(args && args.PORTS);
+      await this.bleBridge.sendCommand(RCX_OPCODE.SET_MOTOR_ON_OFF, [mask]);
+    }
+
     setSensorType() {}
     clearSensor() {}
-    playTone() {}
-    playSound() {}
+
+    async playTone(args) {
+      if (!this.bleBridge.isConnected()) return;
+      const freq = Math.max(
+        31,
+        Math.min(20000, Math.round(Cast.toNumber(args ? args.FREQ : 440)))
+      );
+      const cs = Math.min(255, toCentiseconds(args ? args.SECONDS : 0.5));
+      await this.bleBridge.sendCommand(RCX_OPCODE.PLAY_TONE, [
+        freq & 0xff,
+        (freq >> 8) & 0xff,
+        cs,
+      ]);
+    }
+
+    async playSound(args) {
+      if (!this.bleBridge.isConnected()) return;
+      const idx =
+        RCX_SOUND_INDEX[String(args && args.SOUND)] !== undefined
+          ? RCX_SOUND_INDEX[String(args && args.SOUND)]
+          : 1;
+      await this.bleBridge.sendCommand(RCX_OPCODE.PLAY_SOUND, [idx]);
+    }
+
     setDisplay() {}
     clearTimer() {}
     wait() {}
-    sendMessage() {}
+
+    async sendMessage(args) {
+      if (!this.bleBridge.isConnected()) return;
+      const msg =
+        Math.max(
+          0,
+          Math.min(255, Math.round(Cast.toNumber(args ? args.N : 1)))
+        ) & 0xff;
+      await this.bleBridge.sendCommand(RCX_OPCODE.SET_MESSAGE, [msg]);
+    }
+
     clearMessage() {}
 
     sensorValue() {
@@ -1223,5 +1762,7 @@
     }
   }
 
-  Scratch.extensions.register(new LegoRCX(Scratch.vm && Scratch.vm.runtime));
+  const rcxExtension = new LegoRCX(Scratch.vm && Scratch.vm.runtime);
+  rcxExtension._esp32BridgeProtocol = RCX_ESP32_BRIDGE_PROTOCOL;
+  Scratch.extensions.register(rcxExtension);
 })(Scratch);

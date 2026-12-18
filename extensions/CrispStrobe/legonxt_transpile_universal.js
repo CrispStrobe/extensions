@@ -1241,6 +1241,367 @@
     }
   }
 
+  // ==================== ESP32 BLE BRIDGE BACKEND ====================
+  // Unified Brickwright ESP32 BLE Bridge GATT profile (Nordic UART Service +
+  // 12-byte Control/Status TLV). Bridges CoreBluetooth / Web Bluetooth to
+  // Classic-BT SPP (PIN 1234) on the NXT with zero MFi requirement.
+  const BW_NXT_ESP32_GATT = {
+    SERVICE_UUID: "6e400001-b5a3-f393-e0a9-e50e24dcca9e",
+    RX_UUID: "6e400002-b5a3-f393-e0a9-e50e24dcca9e",
+    TX_UUID: "6e400003-b5a3-f393-e0a9-e50e24dcca9e",
+    CTRL_UUID: "6e400004-b5a3-f393-e0a9-e50e24dcca9e",
+    CTRL_GET_STATUS: 0x01,
+    CTRL_SET_TARGET: 0x02,
+    CTRL_RECONNECT: 0x03,
+    CTRL_RESET: 0x04,
+    CTRL_SET_OPTIONS: 0x05,
+    OPT_NXT_KEEPALIVE: 0x04,
+    DEFAULT_ATT_MTU: 23,
+  };
+
+  function decodeNxtEsp32StatusTLV(bytes) {
+    const view =
+      bytes instanceof DataView
+        ? bytes
+        : new DataView(
+            bytes.buffer,
+            bytes.byteOffset || 0,
+            bytes.byteLength || bytes.length
+          );
+    if (view.byteLength < 12) return null;
+    return {
+      version: view.getUint8(0),
+      mode: view.getUint8(1),
+      linkState: view.getUint8(2),
+      rssi: view.getInt8(3),
+      attMtu: view.getUint16(4, true),
+      txFrames: view.getUint16(6, true),
+      rxFrames: view.getUint16(8, true),
+      errCount: view.getUint16(10, true),
+    };
+  }
+
+  function encodeNxtEsp32Control(opcode, arg = null) {
+    let payload = [];
+    if (typeof arg === "string") {
+      for (let i = 0; i < arg.length; i++) {
+        payload.push(arg.charCodeAt(i) & 0xff);
+      }
+    } else if (arg && arg.length) {
+      payload = Array.from(arg);
+    }
+    const out = new Uint8Array(1 + payload.length);
+    out[0] = opcode & 0xff;
+    out.set(payload, 1);
+    return out;
+  }
+
+  function chunkNxtBytesForBle(
+    data,
+    attMtu = BW_NXT_ESP32_GATT.DEFAULT_ATT_MTU
+  ) {
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    const maxChunk = Math.max(
+      20,
+      (attMtu || BW_NXT_ESP32_GATT.DEFAULT_ATT_MTU) - 3
+    );
+    const chunks = [];
+    for (let offset = 0; offset < bytes.length; offset += maxChunk) {
+      chunks.push(bytes.slice(offset, offset + maxChunk));
+    }
+    return chunks;
+  }
+
+  function frameNxtTelegram(
+    opcode,
+    payload = [],
+    needsReply = false,
+    isSystemCmd = false
+  ) {
+    const cmd = isSystemCmd
+      ? needsReply
+        ? NXT_OPCODE.SYSTEM_CMD
+        : NXT_OPCODE.SYSTEM_CMD_NO_REPLY
+      : needsReply
+        ? NXT_OPCODE.DIRECT_CMD
+        : NXT_OPCODE.DIRECT_CMD_NO_REPLY;
+    const telegram = new Uint8Array([cmd, opcode, ...payload]);
+    const packet = new Uint8Array(telegram.length + 2);
+    packet[0] = telegram.length & 0xff;
+    packet[1] = (telegram.length >> 8) & 0xff;
+    packet.set(telegram, 2);
+    return packet;
+  }
+
+  const NXT_ESP32_BRIDGE_PROTOCOL = {
+    ...BW_NXT_ESP32_GATT,
+    decodeStatusTLV: decodeNxtEsp32StatusTLV,
+    encodeControlCommand: encodeNxtEsp32Control,
+    chunkBytes: chunkNxtBytesForBle,
+    frameTelegram: frameNxtTelegram,
+  };
+
+  class ESP32BLEBridgeBackend {
+    constructor() {
+      this.device = null;
+      this.server = null;
+      this.rxChar = null;
+      this.txChar = null;
+      this.ctrlChar = null;
+      this.connected = false;
+      this.attMtu = BW_NXT_ESP32_GATT.DEFAULT_ATT_MTU;
+      this.lastStatus = null;
+      this.readBuffer = new Uint8Array(0);
+      this.requests = new Map();
+      this.nextId = 0;
+      this._writeQueue = Promise.resolve();
+      this._boundTxHandler = (e) => this._handleTxNotify(e);
+      this._boundCtrlHandler = (e) => this._handleCtrlNotify(e);
+      this._boundDisconnectHandler = () => this._handleDisconnect();
+    }
+
+    async connect(targetOrOptions = null) {
+      const target =
+        typeof targetOrOptions === "string"
+          ? targetOrOptions.trim()
+          : targetOrOptions && targetOrOptions.target
+            ? String(targetOrOptions.target).trim()
+            : "";
+
+      if (targetOrOptions && targetOrOptions.device) {
+        this.device = targetOrOptions.device;
+      } else {
+        if (typeof navigator === "undefined" || !navigator.bluetooth) {
+          throw new Error("Web Bluetooth is not available in this environment");
+        }
+        this.device = await navigator.bluetooth.requestDevice({
+          filters: [
+            { services: [BW_NXT_ESP32_GATT.SERVICE_UUID] },
+            { namePrefix: "BW-NXT-" },
+          ],
+          optionalServices: [BW_NXT_ESP32_GATT.SERVICE_UUID],
+        });
+      }
+
+      if (this.device.addEventListener) {
+        this.device.addEventListener(
+          "gattserverdisconnected",
+          this._boundDisconnectHandler
+        );
+      }
+      this.server = await this.device.gatt.connect();
+      const service = await this.server.getPrimaryService(
+        BW_NXT_ESP32_GATT.SERVICE_UUID
+      );
+      this.rxChar = await service.getCharacteristic(BW_NXT_ESP32_GATT.RX_UUID);
+      this.txChar = await service.getCharacteristic(BW_NXT_ESP32_GATT.TX_UUID);
+      try {
+        this.ctrlChar = await service.getCharacteristic(
+          BW_NXT_ESP32_GATT.CTRL_UUID
+        );
+      } catch (e) {
+        this.ctrlChar = null;
+      }
+
+      if (this.txChar.addEventListener) {
+        this.txChar.addEventListener(
+          "characteristicvaluechanged",
+          this._boundTxHandler
+        );
+      }
+      if (this.txChar.startNotifications) {
+        await this.txChar.startNotifications();
+      }
+
+      if (this.ctrlChar) {
+        if (this.ctrlChar.addEventListener) {
+          this.ctrlChar.addEventListener(
+            "characteristicvaluechanged",
+            this._boundCtrlHandler
+          );
+        }
+        if (this.ctrlChar.startNotifications) {
+          await this.ctrlChar.startNotifications().catch(() => {});
+        }
+        if (this.ctrlChar.readValue) {
+          const statusView = await this.ctrlChar.readValue().catch(() => null);
+          if (statusView) this._ingestStatus(statusView);
+        }
+        // Enable NXT idle keepalive on the ESP32 bridge
+        await this.sendControl(BW_NXT_ESP32_GATT.CTRL_SET_OPTIONS, [
+          BW_NXT_ESP32_GATT.OPT_NXT_KEEPALIVE,
+        ]);
+        if (target) {
+          await this.sendControl(BW_NXT_ESP32_GATT.CTRL_SET_TARGET, target);
+          await this.sendControl(BW_NXT_ESP32_GATT.CTRL_RECONNECT);
+        }
+      }
+
+      this.connected = true;
+      this.readBuffer = new Uint8Array(0);
+      return true;
+    }
+
+    _ingestStatus(value) {
+      const parsed = decodeNxtEsp32StatusTLV(value);
+      if (!parsed) return;
+      this.lastStatus = parsed;
+      if (parsed.attMtu >= BW_NXT_ESP32_GATT.DEFAULT_ATT_MTU) {
+        this.attMtu = parsed.attMtu;
+      }
+    }
+
+    _handleTxNotify(event) {
+      const val = event && event.target && event.target.value;
+      if (!val) return;
+      const bytes = new Uint8Array(
+        val.buffer,
+        val.byteOffset || 0,
+        val.byteLength
+      );
+      if (bytes.length > 0) this.handleData(bytes);
+    }
+
+    _handleCtrlNotify(event) {
+      const val = event && event.target && event.target.value;
+      if (val) this._ingestStatus(val);
+    }
+
+    _handleDisconnect() {
+      this.connected = false;
+      for (const [, req] of this.requests) {
+        clearTimeout(req.timer);
+        req.reject(new Error("ESP32 BLE Bridge disconnected"));
+      }
+      this.requests.clear();
+    }
+
+    async _writeChar(char, bytes) {
+      if (!char) return;
+      if (typeof char.writeValueWithoutResponse === "function") {
+        await char.writeValueWithoutResponse(bytes);
+      } else if (typeof char.writeValue === "function") {
+        await char.writeValue(bytes);
+      }
+    }
+
+    async sendControl(opcode, arg = null) {
+      if (!this.ctrlChar) return false;
+      await this._writeChar(this.ctrlChar, encodeNxtEsp32Control(opcode, arg));
+      return true;
+    }
+
+    disconnect() {
+      this.connected = false;
+      if (this.txChar && this.txChar.removeEventListener) {
+        this.txChar.removeEventListener(
+          "characteristicvaluechanged",
+          this._boundTxHandler
+        );
+      }
+      if (this.ctrlChar && this.ctrlChar.removeEventListener) {
+        this.ctrlChar.removeEventListener(
+          "characteristicvaluechanged",
+          this._boundCtrlHandler
+        );
+      }
+      if (this.device && this.device.removeEventListener) {
+        this.device.removeEventListener(
+          "gattserverdisconnected",
+          this._boundDisconnectHandler
+        );
+      }
+      if (this.device && this.device.gatt && this.device.gatt.connected) {
+        try {
+          this.device.gatt.disconnect();
+        } catch (e) {}
+      }
+      for (const [, req] of this.requests) {
+        clearTimeout(req.timer);
+        req.reject(new Error("Disconnected"));
+      }
+      this.requests.clear();
+      this.readBuffer = new Uint8Array(0);
+      this.rxChar = null;
+      this.txChar = null;
+      this.ctrlChar = null;
+      this.server = null;
+      this.device = null;
+    }
+
+    isConnected() {
+      return this.connected;
+    }
+
+    async sendTelegram(
+      opcode,
+      payload = [],
+      needsReply = false,
+      isSystemCmd = false
+    ) {
+      if (!this.connected || !this.rxChar) {
+        logger.warn("⚠️ [NXT ESP32 BLE] Not connected, skipping send");
+        return null;
+      }
+
+      const packet = frameNxtTelegram(opcode, payload, needsReply, isSystemCmd);
+      const chunks = chunkNxtBytesForBle(packet, this.attMtu);
+
+      const enqueueWrite = () => {
+        this._writeQueue = this._writeQueue.then(async () => {
+          for (const chunk of chunks) {
+            if (!this.connected || !this.rxChar) break;
+            await this._writeChar(this.rxChar, chunk);
+          }
+        });
+        return this._writeQueue;
+      };
+
+      if (needsReply) {
+        const id = this.nextId++;
+        const promise = new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            if (this.requests.has(id)) {
+              this.requests.delete(id);
+              reject(new Error("ESP32 BLE Bridge timeout"));
+            }
+          }, 3000);
+          this.requests.set(id, { opcode, resolve, reject, timer });
+        });
+        await enqueueWrite();
+        return await promise;
+      }
+
+      await enqueueWrite();
+      return null;
+    }
+
+    handleData(data) {
+      const combined = new Uint8Array(this.readBuffer.length + data.length);
+      combined.set(this.readBuffer);
+      combined.set(data, this.readBuffer.length);
+      this.readBuffer = combined;
+
+      while (this.readBuffer.length >= 2) {
+        const len = this.readBuffer[0] | (this.readBuffer[1] << 8);
+        if (this.readBuffer.length < len + 2) break;
+        const telegram = this.readBuffer.slice(2, len + 2);
+        this.readBuffer = this.readBuffer.slice(len + 2);
+        if (telegram.length >= 2 && telegram[0] === NXT_OPCODE.REPLY) {
+          const opcode = telegram[1];
+          for (const [id, req] of this.requests) {
+            if (req.opcode === opcode) {
+              clearTimeout(req.timer);
+              this.requests.delete(id);
+              req.resolve(telegram);
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+
   // ==================== BT CLASS ====================
 
   class BT extends JSONRPC {
@@ -3805,13 +4166,14 @@
       this.runtime = runtime;
       this.extensionId = extensionId;
 
-      // Connection mode: 'scratchlink', 'direct', or 'bridge'
+      // Connection mode: 'scratchlink', 'direct', 'bridge', or 'esp32ble'
       this.connectionMode = "scratchlink";
 
       // Backend instances
       this._btBackend = null; // For scratchlink
       this._serialBackend = null; // For direct
       this._bridgeBackend = null; // For bridge
+      this._esp32BleBackend = null; // For esp32ble
 
       // BT connection
       // this._bt = null;
@@ -3863,7 +4225,7 @@
         return false;
       }
 
-      if (!["scratchlink", "direct", "bridge"].includes(mode)) {
+      if (!["scratchlink", "direct", "bridge", "esp32ble"].includes(mode)) {
         logger.error(`Invalid mode: ${mode}`);
         return false;
       }
@@ -3901,6 +4263,12 @@
         case "bridge":
           logger.log("Bridge mode - use 'connect' block with WebSocket URL");
           // No scan needed - URL provided in connect()
+          break;
+
+        case "esp32ble":
+          logger.log(
+            "ESP32 BLE Bridge mode - use 'connect' block to pair BW-NXT bridge"
+          );
           break;
       }
     }
@@ -3944,6 +4312,20 @@
             logger.error("Bridge connection failed:", error);
             return false;
           }
+
+        case "esp32ble":
+          if (!this._esp32BleBackend) {
+            this._esp32BleBackend = new ESP32BLEBridgeBackend();
+          }
+          try {
+            await this._esp32BleBackend.connect(idOrUrl || null);
+            this._connected = true;
+            this._onConnect();
+            return true;
+          } catch (error) {
+            logger.error("ESP32 BLE Bridge connection failed:", error);
+            return false;
+          }
       }
     }
 
@@ -3970,6 +4352,12 @@
             this._bridgeBackend.disconnect();
           }
           break;
+
+        case "esp32ble":
+          if (this._esp32BleBackend) {
+            this._esp32BleBackend.disconnect();
+          }
+          break;
       }
 
       this.reset(); // Reset shared state
@@ -3994,6 +4382,13 @@
           );
         case "bridge":
           return await this._sendBridge(
+            command,
+            payload,
+            requireReply,
+            isSystemCmd
+          );
+        case "esp32ble":
+          return await this._esp32BleBackend.sendTelegram(
             command,
             payload,
             requireReply,
@@ -4237,6 +4632,11 @@
         case "bridge":
           return this._bridgeBackend && this._bridgeBackend.connected;
 
+        case "esp32ble":
+          return Boolean(
+            this._esp32BleBackend && this._esp32BleBackend.isConnected()
+          );
+
         default:
           return false;
       }
@@ -4344,6 +4744,14 @@
         case "bridge":
           // Use bridge backend
           return await this._bridgeBackend.sendTelegram(
+            command,
+            payload,
+            requireReply,
+            isSystemCmd
+          );
+
+        case "esp32ble":
+          return await this._esp32BleBackend.sendTelegram(
             command,
             payload,
             requireReply,
@@ -5462,6 +5870,8 @@
           return "connect to NXT via Serial";
         case "bridge":
           return "connect to bridge at [URL]";
+        case "esp32ble":
+          return "connect to ESP32 BLE Bridge";
       }
     }
 
@@ -6458,6 +6868,7 @@
             items: [
               { text: "🔗 Scratch Link (Bluetooth)", value: "scratchlink" },
               { text: "🔌 Direct Serial (USB/BTC)", value: "direct" },
+              { text: "📡 ESP32 BLE Bridge (iPad/BLE)", value: "esp32ble" },
               { text: "🌐 Bridge Server (WebSocket)", value: "bridge" },
             ],
           },
@@ -7657,7 +8068,9 @@
       }
     }
   }
-  Scratch.extensions.register(new LegoNXTExtension());
+  const nxtExtension = new LegoNXTExtension();
+  nxtExtension._esp32BridgeProtocol = NXT_ESP32_BRIDGE_PROTOCOL;
+  Scratch.extensions.register(nxtExtension);
   logger.success(
     "🧱 LEGO NXT Extension loaded - Full featured with i18n, sprite state, and maximum debug verbosity!"
   );
