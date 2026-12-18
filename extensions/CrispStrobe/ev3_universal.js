@@ -965,6 +965,490 @@
   }
 
   // ============================================================================
+  // BRICKWRIGHT ESP32 BLE BRIDGE + EV3 DIRECT WI-FI (TCP 5555) BACKENDS
+  // ============================================================================
+  // Unified Brickwright ESP32 BLE Bridge GATT profile (Nordic UART Service +
+  // 12-byte Control/Status TLV). Works over Web Bluetooth and iPadOS
+  // CoreBluetooth with zero MFi ExternalAccessory requirement.
+  const BW_ESP32_GATT = {
+    SERVICE_UUID: "6e400001-b5a3-f393-e0a9-e50e24dcca9e",
+    RX_UUID: "6e400002-b5a3-f393-e0a9-e50e24dcca9e",
+    TX_UUID: "6e400003-b5a3-f393-e0a9-e50e24dcca9e",
+    CTRL_UUID: "6e400004-b5a3-f393-e0a9-e50e24dcca9e",
+    CTRL_GET_STATUS: 0x01,
+    CTRL_SET_TARGET: 0x02,
+    CTRL_RECONNECT: 0x03,
+    CTRL_RESET: 0x04,
+    CTRL_SET_OPTIONS: 0x05,
+    DEFAULT_ATT_MTU: 23,
+    EV3_WIFI_TCP_PORT: 5555,
+  };
+
+  function decodeEsp32StatusTLV(bytes) {
+    const view =
+      bytes instanceof DataView
+        ? bytes
+        : new DataView(
+            bytes.buffer,
+            bytes.byteOffset || 0,
+            bytes.byteLength || bytes.length
+          );
+    if (view.byteLength < 12) return null;
+    return {
+      version: view.getUint8(0),
+      mode: view.getUint8(1),
+      linkState: view.getUint8(2),
+      rssi: view.getInt8(3),
+      attMtu: view.getUint16(4, true),
+      txFrames: view.getUint16(6, true),
+      rxFrames: view.getUint16(8, true),
+      errCount: view.getUint16(10, true),
+    };
+  }
+
+  function encodeEsp32ControlCommand(opcode, argBytes = null) {
+    let payload = [];
+    if (typeof argBytes === "string") {
+      for (let i = 0; i < argBytes.length; i++) {
+        payload.push(argBytes.charCodeAt(i) & 0xff);
+      }
+    } else if (argBytes && argBytes.length) {
+      payload = Array.from(argBytes);
+    }
+    const out = new Uint8Array(1 + payload.length);
+    out[0] = opcode & 0xff;
+    out.set(payload, 1);
+    return out;
+  }
+
+  function chunkBytesForBle(data, attMtu = BW_ESP32_GATT.DEFAULT_ATT_MTU) {
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    const maxChunk = Math.max(
+      20,
+      (attMtu || BW_ESP32_GATT.DEFAULT_ATT_MTU) - 3
+    );
+    const chunks = [];
+    for (let offset = 0; offset < bytes.length; offset += maxChunk) {
+      chunks.push(bytes.slice(offset, offset + maxChunk));
+    }
+    return chunks;
+  }
+
+  /**
+   * Build the LEGO EV3 Wi-Fi TCP 5555 unlock handshake payload.
+   * The EV3 brick responds with `Accept:EV340\r\n\r\n` before accepting raw
+   * `[uint16le len][payload]` direct commands on the same TCP stream.
+   */
+  function buildEv3WiFiUnlockHandshake(serial = "001653000000") {
+    const cleanSerial = String(serial || "001653000000").trim();
+    const text = `GET /target?sn=${cleanSerial} VMTP1.0\r\nProtocol: EV3\r\n\r\n`;
+    const out = new Uint8Array(text.length);
+    for (let i = 0; i < text.length; i++) {
+      out[i] = text.charCodeAt(i) & 0xff;
+    }
+    return out;
+  }
+
+  const ESP32_BRIDGE_PROTOCOL = {
+    ...BW_ESP32_GATT,
+    decodeStatusTLV: decodeEsp32StatusTLV,
+    encodeControlCommand: encodeEsp32ControlCommand,
+    chunkBytes: chunkBytesForBle,
+    buildWiFiUnlockHandshake: buildEv3WiFiUnlockHandshake,
+  };
+
+  class ESP32BLEBridgeBackend {
+    constructor(onConnect, onMessage, onDisconnect = () => {}) {
+      this._onConnect = onConnect;
+      this._onMessage = onMessage;
+      this._onDisconnect = onDisconnect;
+      this.device = null;
+      this.server = null;
+      this.rxChar = null;
+      this.txChar = null;
+      this.ctrlChar = null;
+      this.connected = false;
+      this.attMtu = BW_ESP32_GATT.DEFAULT_ATT_MTU;
+      this.lastStatus = null;
+      this._writeQueue = Promise.resolve();
+      this._boundTxHandler = (event) => this._handleTxNotify(event);
+      this._boundCtrlHandler = (event) => this._handleCtrlNotify(event);
+      this._boundDisconnectHandler = () => this._handleUnexpectedDisconnect();
+    }
+
+    async connect(targetOrOptions = null) {
+      const target =
+        typeof targetOrOptions === "string"
+          ? targetOrOptions.trim()
+          : targetOrOptions && targetOrOptions.target
+            ? String(targetOrOptions.target).trim()
+            : "";
+
+      if (targetOrOptions && targetOrOptions.device) {
+        this.device = targetOrOptions.device;
+      } else {
+        if (typeof navigator === "undefined" || !navigator.bluetooth) {
+          log.error("ESP32BLEBridgeBackend: Web Bluetooth not available");
+          return false;
+        }
+        try {
+          this.device = await navigator.bluetooth.requestDevice({
+            filters: [
+              { services: [BW_ESP32_GATT.SERVICE_UUID] },
+              { namePrefix: "BW-EV3-" },
+            ],
+            optionalServices: [BW_ESP32_GATT.SERVICE_UUID],
+          });
+        } catch (e) {
+          log.warn("ESP32BLEBridgeBackend: Device selection cancelled", e);
+          return false;
+        }
+      }
+
+      try {
+        if (this.device.addEventListener) {
+          this.device.addEventListener(
+            "gattserverdisconnected",
+            this._boundDisconnectHandler
+          );
+        }
+        this.server = await this.device.gatt.connect();
+        const service = await this.server.getPrimaryService(
+          BW_ESP32_GATT.SERVICE_UUID
+        );
+        this.rxChar = await service.getCharacteristic(BW_ESP32_GATT.RX_UUID);
+        this.txChar = await service.getCharacteristic(BW_ESP32_GATT.TX_UUID);
+        try {
+          this.ctrlChar = await service.getCharacteristic(
+            BW_ESP32_GATT.CTRL_UUID
+          );
+        } catch (e) {
+          this.ctrlChar = null;
+        }
+
+        if (this.txChar.addEventListener) {
+          this.txChar.addEventListener(
+            "characteristicvaluechanged",
+            this._boundTxHandler
+          );
+        }
+        if (this.txChar.startNotifications) {
+          await this.txChar.startNotifications();
+        }
+
+        if (this.ctrlChar) {
+          if (this.ctrlChar.addEventListener) {
+            this.ctrlChar.addEventListener(
+              "characteristicvaluechanged",
+              this._boundCtrlHandler
+            );
+          }
+          if (this.ctrlChar.startNotifications) {
+            await this.ctrlChar.startNotifications().catch(() => {});
+          }
+          if (this.ctrlChar.readValue) {
+            const statusView = await this.ctrlChar
+              .readValue()
+              .catch(() => null);
+            if (statusView) this._ingestStatus(statusView);
+          }
+          if (target) {
+            await this.setTarget(target);
+            await this.sendControl(BW_ESP32_GATT.CTRL_RECONNECT);
+          }
+        }
+
+        this.connected = true;
+        log.info("ESP32BLEBridgeBackend: Connected to", this.device.name);
+        this._onConnect();
+        return true;
+      } catch (e) {
+        log.error("ESP32BLEBridgeBackend: Connection failed", e);
+        this.disconnect();
+        return false;
+      }
+    }
+
+    _ingestStatus(value) {
+      const parsed = decodeEsp32StatusTLV(value);
+      if (!parsed) return;
+      this.lastStatus = parsed;
+      if (parsed.attMtu >= BW_ESP32_GATT.DEFAULT_ATT_MTU) {
+        this.attMtu = parsed.attMtu;
+      }
+    }
+
+    _handleTxNotify(event) {
+      const val = event && event.target && event.target.value;
+      if (!val) return;
+      const bytes = new Uint8Array(
+        val.buffer,
+        val.byteOffset || 0,
+        val.byteLength
+      );
+      if (bytes.length > 0) {
+        this._onMessage(bytes);
+      }
+    }
+
+    _handleCtrlNotify(event) {
+      const val = event && event.target && event.target.value;
+      if (val) this._ingestStatus(val);
+    }
+
+    _handleUnexpectedDisconnect() {
+      if (!this.connected) return;
+      this.connected = false;
+      log.warn("ESP32BLEBridgeBackend: GATT server disconnected");
+      this._onDisconnect(this);
+    }
+
+    async _writeChar(char, bytes) {
+      if (!char) return;
+      if (typeof char.writeValueWithoutResponse === "function") {
+        await char.writeValueWithoutResponse(bytes);
+      } else if (typeof char.writeValue === "function") {
+        await char.writeValue(bytes);
+      }
+    }
+
+    send(data) {
+      if (!this.connected || !this.rxChar) {
+        log.warn("ESP32BLEBridgeBackend: Cannot send, not connected");
+        return false;
+      }
+      const chunks = chunkBytesForBle(data, this.attMtu);
+      this._writeQueue = this._writeQueue
+        .then(async () => {
+          for (const chunk of chunks) {
+            if (!this.connected || !this.rxChar) break;
+            await this._writeChar(this.rxChar, chunk);
+          }
+        })
+        .catch((e) => {
+          log.error("ESP32BLEBridgeBackend: Write failed", e);
+        });
+      return true;
+    }
+
+    async sendControl(opcode, arg = null) {
+      if (!this.ctrlChar) return false;
+      const cmd = encodeEsp32ControlCommand(opcode, arg);
+      await this._writeChar(this.ctrlChar, cmd);
+      return true;
+    }
+
+    async setTarget(nameOrMac) {
+      return await this.sendControl(BW_ESP32_GATT.CTRL_SET_TARGET, nameOrMac);
+    }
+
+    disconnect() {
+      log.info("ESP32BLEBridgeBackend: Disconnecting");
+      this.connected = false;
+      if (this.txChar && this.txChar.removeEventListener) {
+        this.txChar.removeEventListener(
+          "characteristicvaluechanged",
+          this._boundTxHandler
+        );
+      }
+      if (this.ctrlChar && this.ctrlChar.removeEventListener) {
+        this.ctrlChar.removeEventListener(
+          "characteristicvaluechanged",
+          this._boundCtrlHandler
+        );
+      }
+      if (this.device && this.device.removeEventListener) {
+        this.device.removeEventListener(
+          "gattserverdisconnected",
+          this._boundDisconnectHandler
+        );
+      }
+      if (this.device && this.device.gatt && this.device.gatt.connected) {
+        try {
+          this.device.gatt.disconnect();
+        } catch (e) {}
+      }
+      this.rxChar = null;
+      this.txChar = null;
+      this.ctrlChar = null;
+      this.server = null;
+      this.device = null;
+    }
+
+    isConnected() {
+      return this.connected;
+    }
+  }
+
+  /**
+   * EV3 Direct Wi-Fi (TCP 5555) Backend / Bridge Helper.
+   *
+   * Connects either via a native host TCP hook (`runtime.openTcpSocket` in
+   * Brickwright desktop/iPad) or via a local WebSocket-to-TCP 5555 relay
+   * (`ev3_bridge.py` / helper endpoint), performing the LEGO EV3 Wi-Fi
+   * `GET /target?sn=... VMTP1.0` unlock handshake when talking to raw TCP 5555.
+   */
+  class EV3WiFi5555Backend {
+    constructor(runtime, onConnect, onMessage, onDisconnect = () => {}) {
+      this.runtime = runtime;
+      this._onConnect = onConnect;
+      this._onMessage = onMessage;
+      this._onDisconnect = onDisconnect;
+      this.connected = false;
+      this.tcpSocket = null;
+      this.ws = null;
+      this.ev3IP = "192.168.178.50";
+      this.ev3Port = BW_ESP32_GATT.EV3_WIFI_TCP_PORT;
+      this.serial = "001653000000";
+    }
+
+    async connect(config = {}) {
+      const {
+        ip = this.ev3IP,
+        port = BW_ESP32_GATT.EV3_WIFI_TCP_PORT,
+        serial = this.serial,
+        bridgeHost = "localhost",
+        bridgePort = 8080,
+        bridgeSsl = false,
+        relayUrl = null,
+      } = config;
+      this.ev3IP = ip;
+      this.ev3Port = port;
+      this.serial = serial;
+
+      const openTcp =
+        (this.runtime && this.runtime.openTcpSocket) ||
+        (typeof Scratch !== "undefined" && Scratch.openTcpSocket);
+
+      // Path 1: Native host TCP socket (Brickwright / Electron / iOS)
+      if (typeof openTcp === "function") {
+        try {
+          const sock = await openTcp(this.ev3IP, this.ev3Port);
+          this.tcpSocket = sock;
+          if (sock.onData) {
+            sock.onData((chunk) => {
+              const bytes =
+                chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+              // Ignore the ASCII `Accept:EV340\r\n\r\n` unlock banner if present
+              if (
+                bytes.length >= 12 &&
+                bytes[0] === 0x41 &&
+                bytes[1] === 0x63 &&
+                bytes[2] === 0x63
+              ) {
+                const idx = bytes.indexOf(0x0a);
+                const rest =
+                  idx >= 0 && idx + 3 < bytes.length
+                    ? bytes.slice(idx + 3)
+                    : null;
+                if (rest && rest.length > 0) this._onMessage(rest);
+                return;
+              }
+              if (bytes.length > 0) this._onMessage(bytes);
+            });
+          }
+          if (sock.onClose) {
+            sock.onClose(() => {
+              this.connected = false;
+              this._onDisconnect(this);
+            });
+          }
+          await sock.write(buildEv3WiFiUnlockHandshake(this.serial));
+          this.connected = true;
+          log.info(
+            `EV3WiFi5555Backend: Connected directly to ${this.ev3IP}:${this.ev3Port}`
+          );
+          this._onConnect();
+          return true;
+        } catch (e) {
+          log.error("EV3WiFi5555Backend: Native TCP connect failed", e);
+          this.disconnect();
+          return false;
+        }
+      }
+
+      // Path 2: Browser WebSocket-to-TCP 5555 bridge helper
+      const proto = bridgeSsl ? "wss" : "ws";
+      const wsUrl =
+        relayUrl ||
+        `${proto}://${bridgeHost}:${bridgePort}/tcp?host=${encodeURIComponent(this.ev3IP)}&port=${this.ev3Port}&sn=${encodeURIComponent(this.serial)}`;
+      log.info("EV3WiFi5555Backend: Connecting via TCP-5555 relay", wsUrl);
+
+      return await new Promise((resolve) => {
+        try {
+          // eslint-disable-next-line extension/check-can-fetch -- talks to user-configured local bridge/brick endpoint set explicitly via a block; canFetch's prompt is UX-degrading and redundant here
+          this.ws = new WebSocket(wsUrl);
+          this.ws.binaryType = "arraybuffer";
+          this.ws.onopen = () => {
+            this.connected = true;
+            this._onConnect();
+            resolve(true);
+          };
+          this.ws.onmessage = (e) => {
+            if (e.data instanceof ArrayBuffer) {
+              const data = new Uint8Array(e.data);
+              if (data.length > 0) this._onMessage(data);
+            }
+          };
+          this.ws.onerror = () => {
+            this.connected = false;
+            resolve(false);
+          };
+          this.ws.onclose = () => {
+            this.connected = false;
+            this._onDisconnect(this);
+          };
+          setTimeout(() => {
+            if (!this.connected) {
+              if (this.ws) this.ws.close();
+              resolve(false);
+            }
+          }, 5000);
+        } catch (e) {
+          log.error("EV3WiFi5555Backend: Relay connection failed", e);
+          resolve(false);
+        }
+      });
+    }
+
+    send(data) {
+      if (!this.connected) {
+        log.warn("EV3WiFi5555Backend: Not connected, cannot send");
+        return false;
+      }
+      if (this.tcpSocket && typeof this.tcpSocket.write === "function") {
+        this.tcpSocket.write(data);
+        return true;
+      }
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(data);
+        return true;
+      }
+      return false;
+    }
+
+    disconnect() {
+      this.connected = false;
+      if (this.tcpSocket && typeof this.tcpSocket.close === "function") {
+        try {
+          this.tcpSocket.close();
+        } catch (e) {}
+      }
+      this.tcpSocket = null;
+      if (this.ws) {
+        try {
+          this.ws.close();
+        } catch (e) {}
+      }
+      this.ws = null;
+    }
+
+    isConnected() {
+      return this.connected;
+    }
+  }
+
+  // ============================================================================
   // LMS TRANSPILER
   // ============================================================================
 
@@ -3207,6 +3691,38 @@
         }
 
         return await this.backend.connect(ip, port);
+      } else if (this.mode === "esp32ble") {
+        this.backend = new ESP32BLEBridgeBackend(
+          () => this._onConnect(),
+          (data) => this._onMessage(data),
+          (backend) => this._retireBackend(backend)
+        );
+        return await this.backend.connect(param || null);
+      } else if (this.mode === "wifi5555") {
+        this.backend = new EV3WiFi5555Backend(
+          this.runtime,
+          () => this._onConnect(),
+          (data) => this._onMessage(data),
+          (backend) => this._retireBackend(backend)
+        );
+        const cfg = {
+          ip: this.ev3IP,
+          port: BW_ESP32_GATT.EV3_WIFI_TCP_PORT,
+          bridgeHost: this.bridgeConfig.host,
+          bridgePort: this.bridgeConfig.port,
+          bridgeSsl: this.bridgeConfig.ssl,
+        };
+        if (typeof param === "string" && param.trim()) {
+          const trimmed = param.trim();
+          if (trimmed.startsWith("ws://") || trimmed.startsWith("wss://")) {
+            cfg.relayUrl = trimmed;
+          } else {
+            const [paramIP, paramPort] = trimmed.split(":");
+            cfg.ip = paramIP;
+            if (paramPort) cfg.port = parseInt(paramPort, 10);
+          }
+        }
+        return await this.backend.connect(cfg);
       }
 
       return false;
@@ -4965,6 +5481,8 @@
               { text: "🔎 Auto-detect", value: "auto" },
               { text: "📱 Web Serial (Chrome/Edge)", value: "serial" },
               { text: "🔵 Scratch Link (Bluetooth)", value: "scratchlink" },
+              { text: "📡 ESP32 BLE Bridge (iPad/BLE)", value: "esp32ble" },
+              { text: "📶 EV3 Wi-Fi Direct (TCP 5555)", value: "wifi5555" },
               { text: "🌉 Bridge Server (WebSocket)", value: "bridge" },
               { text: "🌐 HTTP (Direct EV3)", value: "http" },
             ],
@@ -5897,7 +6415,9 @@
     }
   }
 
-  Scratch.extensions.register(
-    new EV3ComprehensiveExtension(Scratch.vm ? Scratch.vm.runtime : null)
+  const extensionInstance = new EV3ComprehensiveExtension(
+    Scratch.vm ? Scratch.vm.runtime : null
   );
+  extensionInstance._esp32BridgeProtocol = ESP32_BRIDGE_PROTOCOL;
+  Scratch.extensions.register(extensionInstance);
 })(Scratch);
