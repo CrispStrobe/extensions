@@ -447,6 +447,58 @@
             arguments: { ...n("ADDRESS", 104), ...str("BUS", "bus") },
           },
 
+          // ---- Radio (nRF24L01+ 2.4 GHz transceiver) ----
+          "---",
+          {
+            opcode: "rfchannel",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "set [RADIO] channel to [CHANNEL]",
+            arguments: { ...str("RADIO", "radio"), ...n("CHANNEL", 76) },
+          },
+          {
+            opcode: "rfsend",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "send [DATA] on [RADIO]",
+            arguments: { ...str("DATA", "hello"), ...str("RADIO", "radio") },
+          },
+          {
+            opcode: "rfsendnoack",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "send [DATA] without ack on [RADIO]",
+            arguments: { ...str("DATA", "hello"), ...str("RADIO", "radio") },
+          },
+          {
+            opcode: "rflisten",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "set [RADIO] listening [STATE]",
+            arguments: {
+              ...str("RADIO", "radio"),
+              STATE: {
+                type: Scratch.ArgumentType.STRING,
+                menu: "onoffMenu",
+                defaultValue: "on",
+              },
+            },
+          },
+          {
+            opcode: "rfavailable",
+            blockType: Scratch.BlockType.BOOLEAN,
+            text: "[RADIO] packet available?",
+            arguments: str("RADIO", "radio"),
+          },
+          {
+            opcode: "rfread",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "read packet from [RADIO]",
+            arguments: str("RADIO", "radio"),
+          },
+          {
+            opcode: "rfcarrier",
+            blockType: Scratch.BlockType.BOOLEAN,
+            text: "[RADIO] carrier detected?",
+            arguments: str("RADIO", "radio"),
+          },
+
           // ---- Reporters: stubs (hidden) ----
           {
             opcode: "devicestate",
@@ -866,6 +918,146 @@
       return b.parts.some(
         (p) => ADDRESS[p.kind] && ADDRESS[p.kind](p, this._state(p.id)) === want
       );
+    }
+
+    // ---- Radio (nRF24L01+ 2.4 GHz transceiver) ----
+    _rfPart(ref) {
+      return this._i2cPart(ref, "nrf24l01", "RF_");
+    }
+    _rfEncodePayload(data) {
+      const text = String(data ?? "");
+      if (typeof TextEncoder !== "undefined") {
+        return Array.from(new TextEncoder().encode(text).slice(0, 32));
+      }
+      const bytes = [];
+      for (let i = 0; i < text.length && bytes.length < 32; i++) {
+        bytes.push(text.charCodeAt(i) & 0xff);
+      }
+      return bytes;
+    }
+    _rfDecodePayload(bytes) {
+      if (!Array.isArray(bytes) || !bytes.length) return "";
+      if (typeof TextDecoder !== "undefined") {
+        return new TextDecoder().decode(Uint8Array.from(bytes));
+      }
+      return String.fromCharCode(...bytes);
+    }
+    _rfTransmit(radioRef, data, noAck) {
+      const b = this._board();
+      const part = this._rfPart(radioRef);
+      const st = part && this._state(part.id);
+      if (!b || !st || !Array.isArray(st.regs)) return;
+      const bytes = this._rfEncodePayload(data);
+      const aw = st.regs[0x03] & 0x03;
+      const width = aw === 1 ? 3 : aw === 2 ? 4 : 5;
+      const txAddr = (st.addrs && st.addrs.tx) || [
+        0xe7, 0xe7, 0xe7, 0xe7, 0xe7,
+      ];
+      const wantAck = !noAck && !!(st.regs[0x01] & 0x01);
+      const pkt = {
+        to: txAddr.slice(0, width),
+        bytes,
+        noAck: !wantAck,
+        accepted: false,
+        acked: false,
+        ackPayload: null,
+      };
+      // Switch to TX mode (PWR_UP=1, PRIM_RX=0) and reset ARC_CNT.
+      st.regs[0x00] = (st.regs[0x00] | 0x02) & ~0x01;
+      st._ce = false;
+      st.regs[0x09] = 0;
+      st.regs[0x08] &= 0xf0;
+      const ch = st.regs[0x05] & 0x7f;
+      if (Array.isArray(b.parts)) {
+        for (const peer of b.parts) {
+          if (peer.kind !== "nrf24l01" || peer.id === part.id) continue;
+          const peerSt = this._state(peer.id);
+          if (!peerSt || !Array.isArray(peerSt.regs)) continue;
+          if ((peerSt.regs[0x05] & 0x7f) !== ch) continue;
+          if (peerSt._member && typeof peerSt._member.deliver === "function") {
+            peerSt._member.deliver(pkt);
+          } else {
+            const cfg = peerSt.regs[0x00];
+            if (!(cfg & 0x02) || !(cfg & 0x01) || !peerSt._ce) continue;
+            peerSt.regs[0x09] = 1;
+            if (Array.isArray(peerSt.rxFifo) && peerSt.rxFifo.length < 3) {
+              peerSt.rxFifo.push({ pipe: 0, bytes: [...bytes] });
+              peerSt._stFlags = (peerSt._stFlags || 0) | 0x40;
+            }
+            pkt.accepted = true;
+            if (!pkt.noAck && peerSt.regs[0x01] & 0x01) pkt.acked = true;
+          }
+        }
+      }
+      if (!wantAck) {
+        st._stFlags = (st._stFlags || 0) | 0x20;
+      } else if (pkt.acked) {
+        st._stFlags = (st._stFlags || 0) | 0x20;
+        if (
+          pkt.ackPayload &&
+          st.regs[0x1d] & 0x02 &&
+          Array.isArray(st.rxFifo) &&
+          st.rxFifo.length < 3
+        ) {
+          st.rxFifo.push({
+            pipe: 0,
+            bytes: [...pkt.ackPayload],
+            isAckPayload: true,
+          });
+          st._stFlags = (st._stFlags || 0) | 0x40;
+        }
+      } else {
+        const arc = st.regs[0x04] & 0x0f;
+        const plos = Math.min(15, ((st.regs[0x08] >> 4) & 0x0f) + 1);
+        st.regs[0x08] = (plos << 4) | arc;
+        st._stFlags = (st._stFlags || 0) | 0x10;
+      }
+    }
+    rfchannel(a) {
+      const part = this._rfPart(a.RADIO);
+      const st = part && this._state(part.id);
+      if (!st || !Array.isArray(st.regs)) return;
+      const ch = Math.max(0, Math.min(125, Math.trunc(num(a.CHANNEL))));
+      st.regs[0x05] = ch;
+      st.regs[0x08] &= 0x0f;
+    }
+    rfsend(a) {
+      this._rfTransmit(a.RADIO, a.DATA, false);
+    }
+    rfsendnoack(a) {
+      this._rfTransmit(a.RADIO, a.DATA, true);
+    }
+    rflisten(a) {
+      const part = this._rfPart(a.RADIO);
+      const st = part && this._state(part.id);
+      if (!st || !Array.isArray(st.regs)) return;
+      const on = String(a.STATE).toLowerCase() === "on";
+      if (on) {
+        st.regs[0x00] = (st.regs[0x00] & ~0x03) | 0x03;
+        st._ce = true;
+      } else {
+        st.regs[0x00] = (st.regs[0x00] | 0x02) & ~0x01;
+        st._ce = false;
+        st.regs[0x09] = 0;
+      }
+    }
+    rfavailable(a) {
+      const part = this._rfPart(a.RADIO);
+      const st = part && this._state(part.id);
+      return !!(st && Array.isArray(st.rxFifo) && st.rxFifo.length > 0);
+    }
+    rfread(a) {
+      const part = this._rfPart(a.RADIO);
+      const st = part && this._state(part.id);
+      if (!st || !Array.isArray(st.rxFifo) || !st.rxFifo.length) return "";
+      const pkt = st.rxFifo.shift();
+      if (!st.rxFifo.length) st._stFlags = (st._stFlags || 0) & ~0x40;
+      return this._rfDecodePayload(pkt && pkt.bytes);
+    }
+    rfcarrier(a) {
+      const part = this._rfPart(a.RADIO);
+      const st = part && this._state(part.id);
+      return !!(st && Array.isArray(st.regs) && st.regs[0x09] & 1);
     }
 
     // ---- Reporters (stubs) ----
