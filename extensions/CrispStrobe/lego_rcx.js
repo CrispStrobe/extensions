@@ -552,7 +552,7 @@
       const body = this.lines.slice();
 
       const header = [
-        "// Generated from a BrickWright project for the LEGO RCX.",
+        "// Generated from a CrispWright project for the LEGO RCX.",
         "// Compile with NQC:  nqc -d program.nqc",
         "//",
         "// Power is 0..7 (not a percentage) and Wait() is in centiseconds;",

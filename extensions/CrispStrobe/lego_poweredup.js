@@ -1611,7 +1611,7 @@
               reject(
                 new Error(
                   `Could not reach Scratch Link. Tried: ${SCRATCH_LINK_ENDPOINTS.join(", ")}. ` +
-                    "Inside the Brickwright app this service is built in; in a browser it needs Scratch Link installed and running."
+                    "Inside the CrispWright app this service is built in; in a browser it needs Scratch Link installed and running."
                 )
               );
               return;
