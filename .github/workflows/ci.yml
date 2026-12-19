@@ -73,6 +73,10 @@ jobs:
         run: node --test development/test-makecode-ports.js
       - name: micro:bit+ pin pull block
         run: node --test development/test-microbitplus-setpull.js
+      # machine_* / z80_* blocks make the C helpers' bus cycles, and a bus a
+      # booted ROM holds is written by nothing.
+      - name: Machine Bus and Z80 Ports bus cycles
+        run: node --test development/test-machine-bus.js
 
   validate:
     name: Gallery validate (informational)
