@@ -25,23 +25,45 @@
   // finds a bench's gearmotor too.
   const MOTOR_KINDS = /^(dc_motor|gearmotor|dc_motor_encoder)$/i;
   const RELAY_KINDS = /^relay$/i;
+  const LED_KINDS = /^led/i;
   const BUTTON_KINDS = /^(button|pushbutton|switch|tact_switch)$/i;
+  const BUZZER_KINDS = /^(buzzer|piezo|speaker)$/i;
+  const POT_KINDS = /^(pot|potentiometer|trimpot)$/i;
+  const SENSOR_KINDS =
+    /^(sensor|temp|temperature|ldr|photoresistor|ultrasonic|hcsr04|pir|tilt|flex|force|fsr|dht\d+|ntc|ir)/i;
+  const STEPPER_KINDS = /^stepper/i;
+  const NEOPIXEL_KINDS = /^(neopixel|ws2812|ws2812b|strip)$/i;
+  const MATRIX_KINDS = /^(led_matrix|dot_matrix|matrix|max7219|ht16k33)$/i;
+  const DISPLAY_KINDS =
+    /^(seven_?seg|7seg|display|hd44780|char_lcd|char_lcd_i2c|lcd|ssd1306|sh1106|oled|ili9341|ili9341_par|ili9341_parallel|st7735|tft)$/i;
+  const RADIO_KINDS = /^(nrf24l01|radio|rf)$/i;
+  const RTC_KINDS = /^(ds3231|ds1307|rtc|clock)$/i;
+  const EEPROM_KINDS = /^(at24c\d+|eeprom|memory)$/i;
   const BINDING_KINDS = {
     servo: SERVO_KINDS,
     motor: MOTOR_KINDS,
-    led: /^led/i,
+    led: LED_KINDS,
     button: BUTTON_KINDS,
-    buzzer: /^(buzzer|piezo|speaker)$/i,
+    buzzer: BUZZER_KINDS,
     relay: RELAY_KINDS,
-    pot: /^(pot|potentiometer|trimpot)$/i,
-    sensor:
-      /^(sensor|temp|temperature|ldr|photoresistor|ultrasonic|hcsr04|pir|tilt|flex|force|fsr|dht\d+|ntc|ir)/i,
-    stepper: /^stepper/i,
+    pot: POT_KINDS,
+    sensor: SENSOR_KINDS,
+    stepper: STEPPER_KINDS,
+    lcd: LCD_KINDS,
+    oled: OLED_KINDS,
+    tft: TFT_KINDS,
+    neopixel: NEOPIXEL_KINDS,
+    matrix: MATRIX_KINDS,
+    radio: RADIO_KINDS,
+    rtc: RTC_KINDS,
+    eeprom: EEPROM_KINDS,
   };
   const PIN_TOKEN_RE =
     /^(?:[DA]\d{1,2}|GP(?:IO)?\d{1,2}|P[0-7][._][0-7]|P[A-G][0-7])$/i;
+  const I2C_ADDR_RE = /^(?:I2C[\s:=]*)?0x([0-9a-f]{1,2})$/i;
+  const SPI_CS_RE = /^(?:SPI\s+)?(?:CS|CSN|SS)[\s:=]+([A-Z0-9._-]+)$/i;
   const ORDINAL_RE =
-    /^(?:(?:auto\s*\(\s*)?#?(\d+)\s*\)?|(?:servo|motor|relay|led|button|buzzer|sensor|display|lcd|oled|tft|device|stepper|pot)\s*#?(\d+))$/i;
+    /^(?:(?:auto\s*\(\s*)?#?(\d+)\s*\)?|(?:servo|motor|relay|led|button|btn|buzzer|sensor|display|lcd|oled|tft|neopixel|strip|matrix|radio|rf|rtc|clock|eeprom|memory|device|stepper|pot)\s*#?(\d+))$/i;
 
   // Stubs: blocks with no real C driver.  Hidden from palette, methods
   // still exist so saved projects load.  Remove from this set when a
@@ -89,6 +111,13 @@
       });
       const n = (name, def) => ({
         [name]: { type: Scratch.ArgumentType.NUMBER, defaultValue: def ?? 0 },
+      });
+      const menuArg = (name, def, menu) => ({
+        [name]: {
+          type: Scratch.ArgumentType.STRING,
+          defaultValue: def,
+          menu,
+        },
       });
       const is12T = this._is12T();
       const isAVR = this._isAVR();
@@ -177,7 +206,7 @@
             blockType: Scratch.BlockType.COMMAND,
             text: "set relay [RELAY] [STATE]",
             arguments: {
-              ...str("RELAY", "relay1"),
+              ...menuArg("RELAY", "relay1", "relays"),
               STATE: {
                 type: Scratch.ArgumentType.STRING,
                 defaultValue: "on",
@@ -189,13 +218,13 @@
             opcode: "activate",
             blockType: Scratch.BlockType.COMMAND,
             text: "activate device [DEVICE]",
-            arguments: str("DEVICE", "device1"),
+            arguments: menuArg("DEVICE", "device1", "devices"),
           },
           {
             opcode: "deactivate",
             blockType: Scratch.BlockType.COMMAND,
             text: "deactivate device [DEVICE]",
-            arguments: str("DEVICE", "device1"),
+            arguments: menuArg("DEVICE", "device1", "devices"),
           },
           {
             opcode: "lcdprint",
@@ -203,7 +232,7 @@
             text: "lcd print [TEXT] on [DISPLAY]",
             arguments: {
               ...str("TEXT", "Hello"),
-              ...str("DISPLAY", "display1"),
+              ...menuArg("DISPLAY", "display1", "lcds"),
             },
           },
           {
@@ -213,14 +242,14 @@
             arguments: {
               ...n("ROW", 0),
               ...n("COL", 0),
-              ...str("DISPLAY", "display1"),
+              ...menuArg("DISPLAY", "display1", "lcds"),
             },
           },
           {
             opcode: "lcdclear",
             blockType: Scratch.BlockType.COMMAND,
             text: "lcd clear [DISPLAY]",
-            arguments: str("DISPLAY", "display1"),
+            arguments: menuArg("DISPLAY", "display1", "lcds"),
           },
           // ---- OLED (ssd1306) and TFT (ili9341) ----
           // The emitter has emitted these eleven opcodes all along; no
@@ -234,7 +263,7 @@
             text: "oled print [TEXT] on [DISPLAY]",
             arguments: {
               ...str("TEXT", "Hello"),
-              ...str("DISPLAY", "display1"),
+              ...menuArg("DISPLAY", "display1", "oleds"),
             },
           },
           {
@@ -244,14 +273,14 @@
             arguments: {
               ...n("ROW", 0),
               ...n("COL", 0),
-              ...str("DISPLAY", "display1"),
+              ...menuArg("DISPLAY", "display1", "oleds"),
             },
           },
           {
             opcode: "oledclear",
             blockType: Scratch.BlockType.COMMAND,
             text: "oled clear [DISPLAY]",
-            arguments: str("DISPLAY", "display1"),
+            arguments: menuArg("DISPLAY", "display1", "oleds"),
           },
           {
             opcode: "oledpixel",
@@ -261,7 +290,7 @@
               ...n("X", 0),
               ...n("Y", 0),
               ...n("VALUE", 1),
-              ...str("DISPLAY", "display1"),
+              ...menuArg("DISPLAY", "display1", "oleds"),
             },
           },
           {
@@ -272,14 +301,14 @@
               ...n("X", 0),
               ...n("Y", 0),
               ...n("W", 128),
-              ...str("DISPLAY", "display1"),
+              ...menuArg("DISPLAY", "display1", "oleds"),
             },
           },
           {
             opcode: "oledshow",
             blockType: Scratch.BlockType.COMMAND,
             text: "oled show [DISPLAY]",
-            arguments: str("DISPLAY", "display1"),
+            arguments: menuArg("DISPLAY", "display1", "oleds"),
           },
           {
             opcode: "tftprint",
@@ -287,7 +316,7 @@
             text: "tft print [TEXT] on [DISPLAY]",
             arguments: {
               ...str("TEXT", "Hello"),
-              ...str("DISPLAY", "display1"),
+              ...menuArg("DISPLAY", "display1", "tfts"),
             },
           },
           {
@@ -297,14 +326,14 @@
             arguments: {
               ...n("ROW", 0),
               ...n("COL", 0),
-              ...str("DISPLAY", "display1"),
+              ...menuArg("DISPLAY", "display1", "tfts"),
             },
           },
           {
             opcode: "tftclear",
             blockType: Scratch.BlockType.COMMAND,
             text: "tft clear [DISPLAY]",
-            arguments: str("DISPLAY", "display1"),
+            arguments: menuArg("DISPLAY", "display1", "tfts"),
           },
           {
             opcode: "tftpixel",
@@ -316,7 +345,7 @@
               ...n("R", 255),
               ...n("G", 255),
               ...n("B", 255),
-              ...str("DISPLAY", "display1"),
+              ...menuArg("DISPLAY", "display1", "tfts"),
             },
           },
           {
@@ -331,7 +360,7 @@
               ...n("R", 255),
               ...n("G", 0),
               ...n("B", 0),
-              ...str("DISPLAY", "display1"),
+              ...menuArg("DISPLAY", "display1", "tfts"),
             },
           },
           // NeoPixel: 8051-1T only — hidden on 12T, AVR, and Pico
@@ -345,7 +374,7 @@
               ...n("R", 255),
               ...n("G", 0),
               ...n("B", 0),
-              ...str("STRIP", "strip1"),
+              ...menuArg("STRIP", "strip1", "strips"),
             },
           },
           {
@@ -353,7 +382,7 @@
             blockType: Scratch.BlockType.COMMAND,
             hideFromPalette: is12T || isAVR || isPico,
             text: "clear neopixels on [STRIP]",
-            arguments: str("STRIP", "strip1"),
+            arguments: menuArg("STRIP", "strip1", "strips"),
           },
           // 8x8 dot matrix: the micro:bit-style paintable grid. IMAGE is a
           // 64-char '0'..'3' brightness string (row-major, top-down/left);
@@ -375,7 +404,7 @@
                   "00033000" +
                   "00000000",
               },
-              ...str("MATRIX", "matrix1"),
+              ...menuArg("MATRIX", "matrix1", "matrices"),
             },
           },
 
@@ -384,8 +413,11 @@
             opcode: "showdigit",
             blockType: Scratch.BlockType.COMMAND,
             hideFromPalette: STUB,
-            text: "show digit [DIGIT] on [DISPLAY]",
-            arguments: { ...n("DIGIT", 0), ...str("DISPLAY", "display1") },
+            text: "show digit [DIGIT] on display [DISPLAY]",
+            arguments: {
+              ...n("DIGIT", 0),
+              ...menuArg("DISPLAY", "display1", "displays"),
+            },
           },
           {
             opcode: "setrgb",
@@ -393,7 +425,7 @@
             hideFromPalette: STUB,
             text: "set LED [LED] colour to R [R] G [G] B [B]",
             arguments: {
-              ...str("LED", "led1"),
+              ...menuArg("LED", "led1", "leds"),
               ...n("R", 255),
               ...n("G", 0),
               ...n("B", 0),
@@ -408,7 +440,7 @@
               ...n("X", 0),
               ...n("Y", 0),
               ...n("BRIGHTNESS", 100),
-              ...str("MATRIX", "matrix1"),
+              ...menuArg("MATRIX", "matrix1", "matrices"),
             },
           },
           {
@@ -416,7 +448,7 @@
             blockType: Scratch.BlockType.COMMAND,
             hideFromPalette: STUB,
             text: "clear matrix [MATRIX]",
-            arguments: str("MATRIX", "matrix1"),
+            arguments: menuArg("MATRIX", "matrix1", "matrices"),
           },
 
           // ---- Reporters: real drivers ----
@@ -463,31 +495,31 @@
             opcode: "temperature",
             blockType: Scratch.BlockType.REPORTER,
             text: "temperature from [SENSOR]",
-            arguments: str("SENSOR", "sensor1"),
+            arguments: menuArg("SENSOR", "sensor1", "sensors"),
           },
           {
             opcode: "light",
             blockType: Scratch.BlockType.REPORTER,
             text: "light from [SENSOR]",
-            arguments: str("SENSOR", "sensor1"),
+            arguments: menuArg("SENSOR", "sensor1", "sensors"),
           },
           {
             opcode: "distance",
             blockType: Scratch.BlockType.REPORTER,
             text: "distance from [SENSOR]",
-            arguments: str("SENSOR", "sensor1"),
+            arguments: menuArg("SENSOR", "sensor1", "sensors"),
           },
           {
             opcode: "flex",
             blockType: Scratch.BlockType.REPORTER,
             text: "flex of [SENSOR]",
-            arguments: str("SENSOR", "sensor1"),
+            arguments: menuArg("SENSOR", "sensor1", "sensors"),
           },
           {
             opcode: "force",
             blockType: Scratch.BlockType.REPORTER,
             text: "force on [SENSOR]",
-            arguments: str("SENSOR", "sensor1"),
+            arguments: menuArg("SENSOR", "sensor1", "sensors"),
           },
 
           // ---- I2C parts: a DS3231 clock, an AT24C02 memory, the bus ----
@@ -498,7 +530,7 @@
             blockType: Scratch.BlockType.COMMAND,
             text: "set time of [CLOCK] to [HOUR] : [MINUTE] : [SECOND]",
             arguments: {
-              ...str("CLOCK", "clock"),
+              ...menuArg("CLOCK", "clock", "clocks"),
               ...n("HOUR", 12),
               ...n("MINUTE", 0),
               ...n("SECOND", 0),
@@ -507,18 +539,21 @@
           {
             opcode: "eepromwrite",
             blockType: Scratch.BlockType.COMMAND,
-            text: "store [VALUE] at [ADDRESS] in [MEMORY]",
+            text: "store [VALUE] at [ADDRESS] in eeprom [MEMORY]",
             arguments: {
               ...n("VALUE", 0),
               ...n("ADDRESS", 0),
-              ...str("MEMORY", "memory"),
+              ...menuArg("MEMORY", "memory", "memories"),
             },
           },
           {
             opcode: "eepromread",
             blockType: Scratch.BlockType.REPORTER,
-            text: "byte [ADDRESS] of [MEMORY]",
-            arguments: { ...n("ADDRESS", 0), ...str("MEMORY", "memory") },
+            text: "byte [ADDRESS] of eeprom [MEMORY]",
+            arguments: {
+              ...n("ADDRESS", 0),
+              ...menuArg("MEMORY", "memory", "memories"),
+            },
           },
           {
             opcode: "i2cfound",
@@ -533,26 +568,35 @@
             opcode: "rfchannel",
             blockType: Scratch.BlockType.COMMAND,
             text: "set radio [RADIO] channel to [CHANNEL]",
-            arguments: { ...str("RADIO", "radio"), ...n("CHANNEL", 76) },
+            arguments: {
+              ...menuArg("RADIO", "radio", "radios"),
+              ...n("CHANNEL", 76),
+            },
           },
           {
             opcode: "rfsend",
             blockType: Scratch.BlockType.COMMAND,
-            text: "send [DATA] on [RADIO]",
-            arguments: { ...str("DATA", "hello"), ...str("RADIO", "radio") },
+            text: "send [DATA] on radio [RADIO]",
+            arguments: {
+              ...str("DATA", "hello"),
+              ...menuArg("RADIO", "radio", "radios"),
+            },
           },
           {
             opcode: "rfsendnoack",
             blockType: Scratch.BlockType.COMMAND,
-            text: "send [DATA] without ack on [RADIO]",
-            arguments: { ...str("DATA", "hello"), ...str("RADIO", "radio") },
+            text: "send [DATA] without ack on radio [RADIO]",
+            arguments: {
+              ...str("DATA", "hello"),
+              ...menuArg("RADIO", "radio", "radios"),
+            },
           },
           {
             opcode: "rflisten",
             blockType: Scratch.BlockType.COMMAND,
             text: "set radio [RADIO] listening [STATE]",
             arguments: {
-              ...str("RADIO", "radio"),
+              ...menuArg("RADIO", "radio", "radios"),
               STATE: {
                 type: Scratch.ArgumentType.STRING,
                 menu: "onoffMenu",
@@ -563,20 +607,20 @@
           {
             opcode: "rfavailable",
             blockType: Scratch.BlockType.BOOLEAN,
-            text: "[RADIO] packet available?",
-            arguments: str("RADIO", "radio"),
+            text: "radio [RADIO] packet available?",
+            arguments: menuArg("RADIO", "radio", "radios"),
           },
           {
             opcode: "rfread",
             blockType: Scratch.BlockType.REPORTER,
-            text: "read packet from [RADIO]",
-            arguments: str("RADIO", "radio"),
+            text: "read packet from radio [RADIO]",
+            arguments: menuArg("RADIO", "radio", "radios"),
           },
           {
             opcode: "rfcarrier",
             blockType: Scratch.BlockType.BOOLEAN,
-            text: "[RADIO] carrier detected?",
-            arguments: str("RADIO", "radio"),
+            text: "radio [RADIO] carrier detected?",
+            arguments: menuArg("RADIO", "radio", "radios"),
           },
 
           // ---- Reporters: stubs (hidden) ----
@@ -584,82 +628,94 @@
             opcode: "devicestate",
             blockType: Scratch.BlockType.REPORTER,
             hideFromPalette: STUB,
-            text: "state of [DEVICE]",
-            arguments: str("DEVICE", "device1"),
+            text: "state of device [DEVICE]",
+            arguments: menuArg("DEVICE", "device1", "devices"),
           },
           {
             opcode: "ircode",
             blockType: Scratch.BlockType.REPORTER,
             hideFromPalette: STUB,
             text: "ir code from [SENSOR]",
-            arguments: str("SENSOR", "sensor1"),
+            arguments: menuArg("SENSOR", "sensor1", "sensors"),
           },
 
           // ---- Booleans: real drivers ----
           {
             opcode: "pressed",
             blockType: Scratch.BlockType.BOOLEAN,
-            text: "[BUTTON] pressed?",
-            arguments: str("BUTTON", "btn1"),
+            text: "button [BUTTON] pressed?",
+            arguments: menuArg("BUTTON", "btn1", "buttons"),
           },
           {
             opcode: "above",
             blockType: Scratch.BlockType.BOOLEAN,
-            text: "[SENSOR] above [THRESHOLD]",
-            arguments: { ...str("SENSOR", "sensor1"), ...n("THRESHOLD", 30) },
+            text: "sensor [SENSOR] above [THRESHOLD]",
+            arguments: {
+              ...menuArg("SENSOR", "sensor1", "sensors"),
+              ...n("THRESHOLD", 30),
+            },
           },
           {
             opcode: "closer",
             blockType: Scratch.BlockType.BOOLEAN,
-            text: "[SENSOR] closer than [DISTANCE]",
-            arguments: { ...str("SENSOR", "sensor1"), ...n("DISTANCE", 20) },
+            text: "sensor [SENSOR] closer than [DISTANCE]",
+            arguments: {
+              ...menuArg("SENSOR", "sensor1", "sensors"),
+              ...n("DISTANCE", 20),
+            },
           },
           {
             opcode: "motion",
             blockType: Scratch.BlockType.BOOLEAN,
             text: "motion detected on [SENSOR]",
-            arguments: str("SENSOR", "sensor1"),
+            arguments: menuArg("SENSOR", "sensor1", "sensors"),
           },
           {
             opcode: "tilted",
             blockType: Scratch.BlockType.BOOLEAN,
-            text: "[SENSOR] tilted?",
-            arguments: str("SENSOR", "sensor1"),
+            text: "sensor [SENSOR] tilted?",
+            arguments: menuArg("SENSOR", "sensor1", "sensors"),
           },
           {
             opcode: "energised",
             blockType: Scratch.BlockType.BOOLEAN,
-            text: "[DEVICE] energised?",
-            arguments: str("DEVICE", "device1"),
+            text: "device [DEVICE] energised?",
+            arguments: menuArg("DEVICE", "device1", "devices"),
           },
 
           // ---- Hats: real drivers ----
           {
             opcode: "whenabove",
             blockType: Scratch.BlockType.HAT,
-            text: "when [SENSOR] above [THRESHOLD]",
-            arguments: { ...str("SENSOR", "sensor1"), ...n("THRESHOLD", 30) },
+            text: "when sensor [SENSOR] above [THRESHOLD]",
+            arguments: {
+              ...menuArg("SENSOR", "sensor1", "sensors"),
+              ...n("THRESHOLD", 30),
+            },
             isEdgeActivated: true,
           },
           {
             opcode: "whencloser",
             blockType: Scratch.BlockType.HAT,
-            text: "when [SENSOR] closer than [DISTANCE]",
-            arguments: { ...str("SENSOR", "sensor1"), ...n("DISTANCE", 20) },
+            text: "when sensor [SENSOR] closer than [DISTANCE]",
+            arguments: {
+              ...menuArg("SENSOR", "sensor1", "sensors"),
+              ...n("DISTANCE", 20),
+            },
             isEdgeActivated: true,
           },
           {
             opcode: "whenmotion",
             blockType: Scratch.BlockType.HAT,
             text: "when motion on [SENSOR]",
-            arguments: str("SENSOR", "sensor1"),
+            arguments: menuArg("SENSOR", "sensor1", "sensors"),
             isEdgeActivated: true,
           },
           {
             opcode: "whentilted",
             blockType: Scratch.BlockType.HAT,
-            text: "when [SENSOR] tilted",
-            arguments: str("SENSOR", "sensor1"),
+            text: "when sensor [SENSOR] tilted",
+            arguments: menuArg("SENSOR", "sensor1", "sensors"),
             isEdgeActivated: true,
           },
           // whenirreceived: stub (hidden)
@@ -668,7 +724,7 @@
             blockType: Scratch.BlockType.HAT,
             hideFromPalette: STUB,
             text: "when IR received on [SENSOR]",
-            arguments: str("SENSOR", "sensor1"),
+            arguments: menuArg("SENSOR", "sensor1", "sensors"),
             isEdgeActivated: true,
           },
         ],
@@ -685,6 +741,14 @@
               "pot",
               "sensor",
               "stepper",
+              "lcd",
+              "oled",
+              "tft",
+              "neopixel",
+              "matrix",
+              "radio",
+              "rtc",
+              "eeprom",
             ],
           },
           partPins: {
@@ -708,6 +772,10 @@
               "GP0",
               "GP15",
               "P1.0",
+              "I2C 0x3C",
+              "I2C 0x27",
+              "I2C 0x68",
+              "SPI CS=D10",
             ],
           },
           servoMenu: {
@@ -717,6 +785,62 @@
           motorMenu: {
             acceptReporters: true,
             items: "_motorMenu",
+          },
+          relays: {
+            acceptReporters: true,
+            items: "_relaysMenu",
+          },
+          leds: {
+            acceptReporters: true,
+            items: "_ledsMenu",
+          },
+          devices: {
+            acceptReporters: true,
+            items: "_devicesMenu",
+          },
+          lcds: {
+            acceptReporters: true,
+            items: "_lcdsMenu",
+          },
+          oleds: {
+            acceptReporters: true,
+            items: "_oledsMenu",
+          },
+          tfts: {
+            acceptReporters: true,
+            items: "_tftsMenu",
+          },
+          strips: {
+            acceptReporters: true,
+            items: "_stripsMenu",
+          },
+          matrices: {
+            acceptReporters: true,
+            items: "_matricesMenu",
+          },
+          displays: {
+            acceptReporters: true,
+            items: "_displaysMenu",
+          },
+          buttons: {
+            acceptReporters: true,
+            items: "_buttonsMenu",
+          },
+          sensors: {
+            acceptReporters: true,
+            items: "_sensorsMenu",
+          },
+          radios: {
+            acceptReporters: true,
+            items: "_radiosMenu",
+          },
+          clocks: {
+            acceptReporters: true,
+            items: "_clocksMenu",
+          },
+          memories: {
+            acceptReporters: true,
+            items: "_memoriesMenu",
           },
           dirMenu: {
             acceptReporters: false,
@@ -758,6 +882,105 @@
     _isAutoPin(pin) {
       const s = String(pin ?? "").trim();
       return !s || /^auto\b/i.test(s);
+    }
+
+    _parseI2cAddr(raw) {
+      if (typeof raw === "number" && Number.isFinite(raw)) {
+        return Math.trunc(raw) & 0x7f;
+      }
+      const m = I2C_ADDR_RE.exec(String(raw ?? "").trim());
+      if (!m) return null;
+      return parseInt(m[1], 16) & 0x7f;
+    }
+
+    _parseSpiCsPin(raw) {
+      const m = SPI_CS_RE.exec(String(raw ?? "").trim());
+      if (!m) return null;
+      return this._normPin(m[1]) || null;
+    }
+
+    _partI2cAddr(part) {
+      if (!part) return null;
+      const raw =
+        part.params?.address ??
+        part.params?.i2cAddress ??
+        part.address ??
+        part.i2cAddress;
+      if (raw !== undefined && raw !== null && raw !== "") {
+        const parsed =
+          typeof raw === "number"
+            ? Math.trunc(raw) & 0x7f
+            : (this._parseI2cAddr(raw) ??
+              (Number.isFinite(Number(raw))
+                ? Math.trunc(Number(raw)) & 0x7f
+                : null));
+        if (parsed !== null) return parsed;
+      }
+      const kind = String(part.kind || "").toLowerCase();
+      if (kind === "ds3231" || kind === "ds1307") return 0x68;
+      if (kind === "ssd1306" || kind === "sh1106" || kind === "oled")
+        return 0x3c;
+      if (kind === "char_lcd_i2c") return 0x27;
+      if (kind === "at24c02") {
+        const st = this._state(part.id);
+        return 0x50 | ((st && st._addrPins) | 0);
+      }
+      return null;
+    }
+
+    _partSpiCsPins(board, part) {
+      const pins = [];
+      const seen = new Set();
+      const add = (raw) => {
+        const label = String(raw ?? "").trim();
+        if (!label) return;
+        const norm = this._normPin(label);
+        if (!norm || seen.has(norm)) return;
+        seen.add(norm);
+        pins.push(label);
+      };
+      if (part.cs) add(part.cs);
+      if (part.params) {
+        if (part.params.cs) add(part.params.cs);
+        if (part.params.csPin) add(part.params.csPin);
+        if (part.params.csn) add(part.params.csn);
+        if (part.params.ss) add(part.params.ss);
+      }
+      if (
+        part.pins &&
+        typeof part.pins === "object" &&
+        !Array.isArray(part.pins)
+      ) {
+        for (const [k, v] of Object.entries(part.pins)) {
+          if (/^(cs|csn|ss|chip_select)$/i.test(k)) add(v);
+        }
+      }
+      const nets =
+        board && typeof board.getNets === "function"
+          ? board.getNets()
+          : board && Array.isArray(board.nets)
+            ? board.nets
+            : [];
+      for (const net of nets || []) {
+        const terminals = Array.isArray(net.terminals) ? net.terminals : [];
+        const hasCs = terminals.some(
+          (t) =>
+            t &&
+            t.part === part.id &&
+            /^(cs|csn|ss|chip_select)$/i.test(String(t.terminal ?? "").trim())
+        );
+        if (!hasCs) continue;
+        for (const t of terminals) {
+          if (!t || t.part === part.id) continue;
+          const term = String(t.terminal ?? "").trim();
+          if (PIN_TOKEN_RE.test(term)) add(term);
+        }
+        const netName = String(net.name ?? "").trim();
+        if (PIN_TOKEN_RE.test(netName)) add(netName);
+        const netId = String(net.id ?? "").trim();
+        if (PIN_TOKEN_RE.test(netId)) add(netId);
+      }
+      return pins;
     }
 
     _partPins(board, part) {
@@ -802,11 +1025,16 @@
       return pins;
     }
 
-    _partMenu(bindingKind, kindRe, fallbackId) {
+    _menuForKind(bindingKind, kindRe, fallbackId) {
       const items = [];
       const seen = new Set();
+      const matchesBinding = (kind) => {
+        if (bindingKind === null || bindingKind === undefined) return true;
+        if (Array.isArray(bindingKind)) return bindingKind.includes(kind);
+        return kind === bindingKind;
+      };
       for (const binding of this._partBindings.values()) {
-        if (binding.kind !== bindingKind) continue;
+        if (!matchesBinding(binding.kind)) continue;
         const key = binding.name.toLowerCase();
         if (seen.has(key)) continue;
         seen.add(key);
@@ -819,12 +1047,24 @@
       const b = this._board();
       if (b && Array.isArray(b.parts)) {
         for (const part of b.parts) {
-          if (!kindRe.test(String(part.kind || ""))) continue;
+          if (kindRe && !kindRe.test(String(part.kind || ""))) continue;
           const key = String(part.id).toLowerCase();
           if (seen.has(key)) continue;
           seen.add(key);
-          const pins = this._partPins(b, part);
-          const label = pins.length ? `${part.id} (${pins[0]})` : part.id;
+          const csPins = this._partSpiCsPins(b, part);
+          let hint = "";
+          if (csPins.length) {
+            hint = `SPI CS=${csPins[0]}`;
+          } else {
+            const addr = this._partI2cAddr(part);
+            if (addr !== null) {
+              hint = `I2C 0x${addr.toString(16).toUpperCase().padStart(2, "0")}`;
+            } else {
+              const pins = this._partPins(b, part);
+              if (pins.length) hint = pins[0];
+            }
+          }
+          const label = hint ? `${part.id} (${hint})` : part.id;
           items.push({ text: label, value: part.id });
         }
       }
@@ -835,11 +1075,71 @@
     }
 
     _servoMenu() {
-      return this._partMenu("servo", SERVO_KINDS, "servo1");
+      return this._menuForKind("servo", SERVO_KINDS, "servo1");
     }
 
     _motorMenu() {
-      return this._partMenu("motor", MOTOR_KINDS, "motor1");
+      return this._menuForKind("motor", MOTOR_KINDS, "motor1");
+    }
+
+    _relaysMenu() {
+      return this._menuForKind("relay", RELAY_KINDS, "relay1");
+    }
+
+    _ledsMenu() {
+      return this._menuForKind("led", LED_KINDS, "led1");
+    }
+
+    _devicesMenu() {
+      return this._menuForKind(null, null, "device1");
+    }
+
+    _lcdsMenu() {
+      return this._menuForKind("lcd", LCD_KINDS, "display1");
+    }
+
+    _oledsMenu() {
+      return this._menuForKind("oled", OLED_KINDS, "display1");
+    }
+
+    _tftsMenu() {
+      return this._menuForKind("tft", TFT_KINDS, "display1");
+    }
+
+    _stripsMenu() {
+      return this._menuForKind("neopixel", NEOPIXEL_KINDS, "strip1");
+    }
+
+    _matricesMenu() {
+      return this._menuForKind("matrix", MATRIX_KINDS, "matrix1");
+    }
+
+    _displaysMenu() {
+      return this._menuForKind(
+        ["lcd", "oled", "tft"],
+        DISPLAY_KINDS,
+        "display1"
+      );
+    }
+
+    _buttonsMenu() {
+      return this._menuForKind("button", BUTTON_KINDS, "btn1");
+    }
+
+    _sensorsMenu() {
+      return this._menuForKind("sensor", SENSOR_KINDS, "sensor1");
+    }
+
+    _radiosMenu() {
+      return this._menuForKind("radio", RADIO_KINDS, "radio");
+    }
+
+    _clocksMenu() {
+      return this._menuForKind("rtc", RTC_KINDS, "clock");
+    }
+
+    _memoriesMenu() {
+      return this._menuForKind("eeprom", EEPROM_KINDS, "memory");
     }
 
     // ---- Commands (real) ----
@@ -884,6 +1184,24 @@
         );
     }
     _matchPin(board, family, pinStr) {
+      const i2cAddr = this._parseI2cAddr(pinStr);
+      if (i2cAddr !== null) {
+        const found = family.find((p) => this._partI2cAddr(p) === i2cAddr);
+        return found ? found.id : null;
+      }
+      const spiCs = this._parseSpiCsPin(pinStr);
+      if (spiCs) {
+        const byCs = family.find((p) =>
+          this._partSpiCsPins(board, p).some(
+            (pin) => this._normPin(pin) === spiCs
+          )
+        );
+        if (byCs) return byCs.id;
+        const byAnyPin = family.find((p) =>
+          this._partPins(board, p).some((pin) => this._normPin(pin) === spiCs)
+        );
+        return byAnyPin ? byAnyPin.id : null;
+      }
       const target = this._normPin(pinStr);
       if (!target) return null;
       const found = family.find((p) =>
@@ -947,8 +1265,12 @@
       // 2. Exact breadboard part ID
       if (b.parts.some((p) => p.id === s)) return s;
 
-      // 3. Direct pin match against wired parts of matching kind
-      if (PIN_TOKEN_RE.test(s)) {
+      // 3. Direct pin, I2C address, or SPI CS match against wired parts of matching kind
+      if (
+        PIN_TOKEN_RE.test(s) ||
+        this._parseI2cAddr(s) !== null ||
+        this._parseSpiCsPin(s) !== null
+      ) {
         const byPin = this._matchPin(b, family, s);
         if (byPin) return byPin;
       }
@@ -1112,7 +1434,11 @@
 
       // Keep saved projects that name a package. Ordinals address strips,
       // including a strip assembled from multiple wired packages.
-      const lookup = String(ref);
+      const raw = String(ref ?? "").trim();
+      let lookup = raw;
+      if (!ids.has(lookup) && !/^\d+$/.test(lookup)) {
+        lookup = this._device(raw, NEOPIXEL_KINDS);
+      }
       const heads = parts.filter((part) => !previous.has(part.id));
       const ordinal = Number(lookup);
       const head = ids.has(lookup) ? lookup : heads[ordinal - 1]?.id;
@@ -1153,7 +1479,11 @@
     showimage(a) {
       const b = this._board();
       if (b && b.setDeviceControl)
-        b.setDeviceControl(a.MATRIX, "image", String(a.IMAGE));
+        b.setDeviceControl(
+          this._device(a.MATRIX, MATRIX_KINDS),
+          "image",
+          String(a.IMAGE)
+        );
     }
 
     // ---- Commands (stubs — methods exist so saved projects load) ----
@@ -1176,11 +1506,11 @@
       return st ? (st.direction ?? "stopped") : "stopped";
     }
     temperature(a) {
-      const st = this._state(a.SENSOR);
+      const st = this._state(this._device(a.SENSOR, SENSOR_KINDS));
       return st ? (st.temperature ?? 0) : 0;
     }
     light(a) {
-      const st = this._state(a.SENSOR);
+      const st = this._state(this._device(a.SENSOR, SENSOR_KINDS));
       return st ? (st.lux ?? 0) : 0;
     }
     distance(a) {
@@ -1201,15 +1531,17 @@
         const width = board.measureUltrasonic(id, pins);
         return width === null ? 999 : Math.round(width / 58);
       }
-      const state = this._state(name);
+      const state = this._state(
+        id !== name ? id : this._device(name, SENSOR_KINDS)
+      );
       return state?.distance ?? 0;
     }
     flex(a) {
-      const st = this._state(a.SENSOR);
+      const st = this._state(this._device(a.SENSOR, SENSOR_KINDS));
       return st ? (st.flex ?? 0) : 0;
     }
     force(a) {
-      const st = this._state(a.SENSOR);
+      const st = this._state(this._device(a.SENSOR, SENSOR_KINDS));
       return st ? (st.force ?? 0) : 0;
     }
 
@@ -1221,10 +1553,18 @@
     // memory "EEPROM_memory"), or by ordinal in its family.
     _i2cPart(ref, kind, prefix) {
       const b = this._board();
-      const s = String(ref);
+      const s = String(ref ?? "").trim();
       if (!b || !Array.isArray(b.parts)) return null;
       const exact = b.parts.find((p) => p.id === s || p.id === prefix + s);
       if (exact) return exact.kind === kind ? exact : null;
+      const kindRe = new RegExp(`^${kind}$`, "i");
+      const resolved = this._device(s, kindRe);
+      if (resolved && resolved !== s) {
+        const byDevice = b.parts.find(
+          (p) => p.id === resolved && p.kind === kind
+        );
+        if (byDevice) return byDevice;
+      }
       const family = b.parts.filter((p) => p.kind === kind);
       const n = parseInt(s, 10);
       if (Number.isFinite(n) && n >= 1) return family[n - 1] || null;
@@ -1413,12 +1753,12 @@
 
     // ---- Reporters (stubs) ----
     devicestate(a) {
-      const st = this._state(a.DEVICE);
+      const st = this._state(this._device(a.DEVICE, null));
       if (!st) return "unknown";
       return "energized" in st ? (st.energized ? "on" : "off") : "unknown";
     }
     ircode(a) {
-      const st = this._state(a.SENSOR);
+      const st = this._state(this._device(a.SENSOR, SENSOR_KINDS));
       return st ? (st.code ?? 0) : 0;
     }
 
@@ -1428,23 +1768,23 @@
       return !!(st && st.pressed);
     }
     above(a) {
-      const st = this._state(a.SENSOR);
+      const st = this._state(this._device(a.SENSOR, SENSOR_KINDS));
       return ((st && st.value) ?? 0) > num(a.THRESHOLD);
     }
     closer(a) {
-      const st = this._state(a.SENSOR);
+      const st = this._state(this._device(a.SENSOR, SENSOR_KINDS));
       return ((st && st.distance) ?? 999) < num(a.DISTANCE);
     }
     motion(a) {
-      const st = this._state(a.SENSOR);
+      const st = this._state(this._device(a.SENSOR, SENSOR_KINDS));
       return !!(st && st.motion);
     }
     tilted(a) {
-      const st = this._state(a.SENSOR);
+      const st = this._state(this._device(a.SENSOR, SENSOR_KINDS));
       return !!(st && st.tilted);
     }
     energised(a) {
-      const st = this._state(a.DEVICE);
+      const st = this._state(this._device(a.DEVICE, null));
       return !!(st && st.energized);
     }
 
@@ -1462,7 +1802,7 @@
       return this.tilted(a);
     }
     whenirreceived(a) {
-      const st = this._state(a.SENSOR);
+      const st = this._state(this._device(a.SENSOR, SENSOR_KINDS));
       return !!(st && st.irReceived);
     }
   }
