@@ -494,6 +494,8 @@
 
       // Then float after 1 second
       this._brakeTimeout = setTimeout(() => {
+        this._brakeTimeout = null;
+        if (!this._parent.isConnected()) return;
         const floatCmd = [this._portId, 1, 1, 0];
         this._parent.send(
           WeDo2BLE.outputCommand,
@@ -527,6 +529,7 @@
     constructor() {
       this._connected = false;
       this._onMessageCallback = null;
+      this._onDisconnectCallback = null;
     }
 
     // eslint-disable-next-line require-await
@@ -556,6 +559,10 @@
     onMessage(callback) {
       this._onMessageCallback = callback;
     }
+
+    onDisconnect(callback) {
+      this._onDisconnectCallback = callback;
+    }
   }
 
   class BLEAdapter extends ConnectionAdapter {
@@ -583,9 +590,12 @@
 
         logger.info(`Device selected: ${this._device.name || "WeDo 2.0"}`);
 
-        this._device.addEventListener("gattserverdisconnected", () => {
-          logger.warn("Device disconnected");
+        const device = this._device;
+        device.addEventListener("gattserverdisconnected", () => {
+          if (this._device !== device) return;
+          logger.info("Device disconnected");
           this._connected = false;
+          this._onDisconnectCallback?.();
         });
 
         logger.info("Connecting to GATT server...");
@@ -892,10 +902,12 @@
         });
     }
 
-    _onClose() {
-      logger.warn("Socket closed");
+    _onClose(event) {
       const wasConnected = this._connected;
       this._abort(new Error("Scratch Link socket closed"));
+      this._onDisconnectCallback?.();
+      if (event?.wasClean) return;
+      logger.warn("Socket closed");
 
       if (this._runtime && wasConnected) {
         this._runtime.emit(
@@ -1087,6 +1099,7 @@
       this._heartbeatInterval = null;
       this._scanPromise = null;
       this._initializing = false;
+      this._onProjectStop = null;
 
       // Hub status
       this.hubStatus = {
@@ -1111,7 +1124,6 @@
       if (this._runtime) {
         try {
           this._runtime.registerPeripheralExtension(extensionId, this);
-          this._runtime.on("PROJECT_STOP_ALL", this.stopAll.bind(this));
           logger.info("✓ Registered as peripheral extension");
         } catch (error) {
           logger.warn("Could not register peripheral extension:", error);
@@ -1159,7 +1171,11 @@
           throw new Error(`Invalid connection type: ${this._connectionType}`);
       }
 
-      this._connection.onMessage((uuid, data) => this._onMessage(uuid, data));
+      const connection = this._connection;
+      connection.onMessage((uuid, data) => this._onMessage(uuid, data));
+      connection.onDisconnect(() => {
+        if (this._connection === connection) this.reset();
+      });
 
       logger.info("Calling connection.connect()");
       return this.connect();
@@ -1182,6 +1198,14 @@
         }
         this._initializing = false;
         if (this._runtime) {
+          if (!this._onProjectStop) {
+            this._onProjectStop = () =>
+              this.stopAll().catch((error) => {
+                if (this.isConnected())
+                  logger.error("Stopping hub failed:", error);
+              });
+            this._runtime.on("PROJECT_STOP_ALL", this._onProjectStop);
+          }
           this._runtime.emit(this._runtime.constructor.PERIPHERAL_CONNECTED);
         }
       } catch (error) {
@@ -1233,8 +1257,16 @@
       }
     }
 
+    _unwatchProjectStop() {
+      if (!this._onProjectStop) return;
+      this._runtime.removeListener?.("PROJECT_STOP_ALL", this._onProjectStop);
+      this._onProjectStop = null;
+    }
+
     async disconnect() {
       logger.info("Disconnecting WeDo 2.0 Hub...");
+      this._unwatchProjectStop();
+      this._clearMotorBrakes();
 
       if (this._heartbeatInterval) {
         clearInterval(this._heartbeatInterval);
@@ -1340,10 +1372,15 @@
         return Promise.resolve();
       }
 
-      const pending = this._connection.send(characteristic, data);
+      const connection = this._connection;
+      const pending = connection.send(characteristic, data);
       // Motor commands and PROJECT_STOP_ALL may intentionally fire and forget.
       // Report failed writes without changing the promise received by awaiters.
-      pending.catch((error) => logger.error("Command send failed:", error));
+      pending.catch((error) => {
+        if (this._connection === connection && connection.isConnected()) {
+          logger.error("Command send failed:", error);
+        }
+      });
       return pending;
     }
 
@@ -1395,6 +1432,8 @@
 
     reset() {
       logger.info("Resetting hub state");
+      this._unwatchProjectStop();
+      this._clearMotorBrakes();
       this._devices = {};
       this._ports = {};
 
@@ -1410,6 +1449,12 @@
       this.tiltX = 0;
       this.tiltY = 0;
       this.distance = 0;
+    }
+
+    _clearMotorBrakes() {
+      for (const device of Object.values(this._devices)) {
+        if (device instanceof WeDo2Motor) device._clearBrake();
+      }
     }
 
     _startHeartbeat() {

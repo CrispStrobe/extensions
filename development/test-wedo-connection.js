@@ -16,12 +16,13 @@ function setup(configure = () => {}) {
   let extension;
   let hub;
   let registrations = 0;
-  let listeners = 0;
+  const listeners = new Set();
   let nextTimer = 0;
   const timers = new Map();
   const intervals = new Set();
   const sockets = [];
   const events = [];
+  const errors = [];
   const runtime = {
     constructor: {
       PERIPHERAL_CONNECTED: "connected",
@@ -32,8 +33,13 @@ function setup(configure = () => {}) {
       hub = instance;
       registrations++;
     },
-    on() {
-      listeners++;
+    on(event, callback) {
+      assert.equal(event, "PROJECT_STOP_ALL");
+      listeners.add(callback);
+    },
+    removeListener(event, callback) {
+      assert.equal(event, "PROJECT_STOP_ALL");
+      listeners.delete(callback);
     },
     emit(event) {
       events.push(event);
@@ -94,7 +100,10 @@ function setup(configure = () => {}) {
   vm.runInNewContext(source, {
     console: Object.fromEntries(
       ["log", "info", "debug", "warn", "error", "group", "groupEnd"].map(
-        (key) => [key, () => {}]
+        (key) => [
+          key,
+          key === "error" ? (...args) => errors.push(args) : () => {},
+        ]
       )
     ),
     btoa,
@@ -132,6 +141,7 @@ function setup(configure = () => {}) {
     extension,
     sockets,
     events,
+    errors,
     timers,
     intervals,
     get hub() {
@@ -141,7 +151,7 @@ function setup(configure = () => {}) {
       return registrations;
     },
     get listeners() {
-      return listeners;
+      return listeners.size;
     },
     expire(ms) {
       const entry = [...timers.values()].find((timer) => timer.ms === ms);
@@ -160,10 +170,16 @@ test("inline open/discovery/replies complete; concurrent Connect shares one atte
   assert.equal(f.extension.isConnected(), true);
   assert.equal(f.sockets.length, 1);
   assert.equal(f.events.filter((event) => event === "connected").length, 1);
+  assert.equal(f.listeners, 1);
   assert.equal(f.timers.size, 0);
   await f.extension.disconnect();
   assert.equal(f.intervals.size, 0);
   assert.equal(f.timers.size, 0);
+  assert.equal(f.listeners, 0);
+  await f.extension.connect();
+  assert.equal(f.listeners, 1);
+  await f.extension.disconnect();
+  assert.equal(f.listeners, 0);
 });
 
 test("close before open rejects and retry reuses the registered hub", async () => {
@@ -172,12 +188,14 @@ test("close before open rejects and retry reuses the registered hub", async () =
   });
   await assert.rejects(f.extension.connect(), /socket closed/);
   assert.equal(f.sockets[0].closed, true);
+  assert.equal(f.listeners, 0);
   await f.extension.connect();
   assert.equal(f.extension.isConnected(), true);
   assert.equal(f.registrations, 1);
   assert.equal(f.listeners, 1);
   assert.equal(f.timers.size, 0);
   await f.extension.disconnect();
+  assert.equal(f.listeners, 0);
 });
 
 test("a socket that never opens is cancelled after ten seconds", async () => {
@@ -307,12 +325,29 @@ test("established socket loss rejects a pending read and permits reconnect", asy
   socket.onClose();
   await result;
   assert.equal(f.extension.isConnected(), false);
+  assert.equal(f.listeners, 0);
+  assert.equal(f.intervals.size, 0);
   assert.equal(f.events.filter((event) => event === "lost").length, 1);
   assert.equal(connection._requests.size, 0);
   await f.extension.connect();
   assert.equal(f.intervals.size, 1);
   assert.equal(f.timers.size, 0);
   await f.extension.disconnect();
+});
+
+test("retiring a WeDo link cancels the motor's delayed float and pending brake", async () => {
+  const f = setup();
+  await f.extension.connect();
+  const socket = f.sockets[0];
+  socket.sendMessage = () => {};
+  f.hub.getMotor(1).turnOff();
+  assert.ok([...f.timers.values()].some((timer) => timer.ms === 1000));
+  socket.onClose({ wasClean: true });
+  await flush();
+  assert.equal(f.listeners, 0);
+  assert.equal(f.timers.size, 0);
+  assert.equal(f.intervals.size, 0);
+  assert.deepEqual(f.errors, []);
 });
 
 test("cancelling hub initialization prevents a later success event or heartbeat", async () => {

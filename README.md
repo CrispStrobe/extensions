@@ -1,7 +1,7 @@
 # CrispStrobe extension gallery
 
 A curated Scratch/TurboWarp extension gallery, served as static files from
-GitHub Pages. It began as an EV3dev bridge and now hosts **22 extensions**
+GitHub Pages. It began as an EV3dev bridge and now hosts **27 extensions**
 covering LEGO hardware, an 8051 microcontroller, a circuit simulator and some
 general-purpose block sets.
 
@@ -15,12 +15,13 @@ general-purpose block sets.
 | **Microcontroller** | `stc12` — compile Scratch blocks to C for an STC12C5A60S2 and flash it; `stc12live` — drive the same chip live over a serial link |
 | **Circuit** | `circuit` — read voltages, currents and net state from a simulated breadboard; `ledcube` — a 4x4x4 LED cube surface |
 | **General** | `arrays`, `csp` (constraint solving), `gamepad`, `planetemaths` |
+| **MakeCode ports** | `spriteutils`, `statusbars`, `carnival`, `settingsblocks`, `neopixel` — Scratch-native ports of MIT-licensed MakeCode extensions (credits and licences in each header and `licenses/makecode-extensions.MIT.txt`) |
 
 Two of these are consumed twice over, and the distinction matters:
 
 - **Live-loaded from here** by editors that accept an extension URL. A project
   declares the URL, the editor fetches the JS at runtime.
-- **Bundled** into `brickwright-lite`, which ships its own copy under
+- **Bundled** into **CrispWright** (`CrispStrobe/crispwright`), which ships its own copy under
   `overlay/scratch-vm/src/extensions/crispstrobe/` so it can run with no
   network and pass store review. The gallery copy and the bundled copy are
   checked against each other by a conformance test in `sb3-creator`
@@ -258,7 +259,7 @@ combining the file into a Larger Work under other terms, requiring only that the
 MPL-covered files stay MPL and their source remain available — which it is, here.
 That is compatible with closed distribution channels in a way GPL-3.0 is not.
 
-`brickwright-lite` therefore bundles these extensions and **no GPL-3.0 material
+CrispWright therefore bundles these extensions and **no GPL-3.0 material
 from upstream**: no images, no development server, no website code. Verified
 rather than assumed — every bundled file's licence header was checked, and the
 repo contains no vendored gallery images.

@@ -61,12 +61,22 @@ jobs:
       # over Scratch Link and the bridge backend.
       - name: NXT direct command replies
         run: node --test development/test-nxt-direct-commands.js
+      # Brickwright ESP32 BLE Bridges (EV3, NXT, RCX, Power Functions, Mould King, nRF24) + EV3 Wi-Fi TCP 5555
+      - name: ESP32 BLE Bridges and Power Functions
+        run: node --test development/test-esp32-ble-bridges.js
       # stc12 `show number` on the Prechin A2 7-segment: right-aligned, the
       # minus directly before the most significant digit.
       - name: stc12 7-segment show number
         run: node development/test-stc12-sevenseg.js
+      # The five MakeCode ports against a mocked Scratch runtime.
+      - name: MakeCode ports
+        run: node --test development/test-makecode-ports.js
       - name: micro:bit+ pin pull block
         run: node --test development/test-microbitplus-setpull.js
+      # machine_* / z80_* blocks make the C helpers' bus cycles, and a bus a
+      # booted ROM holds is written by nothing.
+      - name: Machine Bus and Z80 Ports bus cycles
+        run: node --test development/test-machine-bus.js
 
   validate:
     name: Gallery validate (informational)

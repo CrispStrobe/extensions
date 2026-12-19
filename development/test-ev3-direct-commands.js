@@ -12,9 +12,10 @@ const source = fs.readFileSync(
 );
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function setup() {
+function setup({ acknowledgeWrites = true } = {}) {
   let extension;
   const sent = [];
+  const warnings = [];
   const socket = {
     setOnOpen(fn) {
       this.onOpen = fn;
@@ -54,7 +55,7 @@ function setup() {
         });
       } else if (request.method === "send") {
         sent.push([...Buffer.from(request.params.message, "base64")]);
-        reply();
+        if (acknowledgeWrites) reply();
       } else {
         reply();
       }
@@ -72,7 +73,10 @@ function setup() {
         "error",
         "group",
         "groupEnd",
-      ].map((key) => [key, quiet])
+      ].map((key) => [
+        key,
+        key === "warn" ? (...args) => warnings.push(args) : quiet,
+      ])
     ),
     window: { addEventListener: quiet },
     btoa,
@@ -100,7 +104,7 @@ function setup() {
       ArgumentType: {},
     },
   });
-  return { extension, socket, sent };
+  return { extension, socket, sent, warnings };
 }
 
 async function connect(f) {
@@ -145,6 +149,47 @@ test("ev3: a reply split across two messages resolves its request", async () => 
   f.socket.receive(reply.subarray(4));
   assert.equal(await value, 42);
   await f.extension.disconnect();
+});
+
+for (const [label, disconnect] of [
+  ["the disconnect block", (f) => f.extension.disconnect()],
+  ["the Scratch Link peer closing", (f) => f.socket.close()],
+]) {
+  test(`ev3: ${label} settles pending sensor reads without logging a timeout`, async () => {
+    const f = setup({ acknowledgeWrites: false });
+    await connect(f);
+    const value = f.extension.ev3.getSensor(0, 0, 0);
+    assert.equal(
+      f.sent.length,
+      1,
+      "there is a sensor request awaiting a reply"
+    );
+    await disconnect(f);
+    assert.equal(f.extension.ev3.pendingRequests.size, 0);
+    assert.equal(await value, 0);
+    assert.equal(await f.extension.ev3.getSensor(0, 0, 0), 0);
+    assert.deepEqual(f.warnings, []);
+  });
+}
+
+test("ev3: a missing reply on the active connection still reports a timeout", async () => {
+  const f = setup();
+  await connect(f);
+  try {
+    assert.equal(await f.extension.ev3.getSensor(0, 0, 0), 0);
+    assert.ok(
+      f.warnings.some((fields) =>
+        fields.includes("EV3Peripheral: Request timeout")
+      )
+    );
+    assert.ok(
+      f.warnings.some((fields) =>
+        fields.includes("EV3Peripheral: No sensor response")
+      )
+    );
+  } finally {
+    await f.extension.disconnect();
+  }
 });
 
 test("ev3: start motor at % power is opOUTPUT_POWER (unregulated), not OUTPUT_SPEED", async () => {

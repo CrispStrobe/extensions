@@ -129,6 +129,52 @@
     "-90": [-1, 0],
   };
 
+  // The rest of MakeCode's control, led, pins and serial, one line a block (this file loads with the
+  // editor): opcode, kind (c command, r reporter, b boolean, h hat), text; [NAME:default] or
+  // [NAME:default:menu] is an argument.
+  const MORE_BLOCKS = `waitevent c wait for event [SOURCE:4000] [VALUE:0]
+devicename r device name
+devicelongserial r device long serial number
+compareversion r compare version [A:1.0] with [B:1.1]
+screenshot r screenshot
+createbigimage r create big image [LEDS:0000000000:0000000000:0000000000:0000000000:0000000000]
+pitchpin c set analog pitch pin [PIN:P0:spiPin]
+pitchvolume c set analog pitch volume to [VOL:255]
+getpitchvolume r analog pitch volume
+analogpitch c analog pitch [FREQ:440] hz for [MS:500] ms
+i2cwritestatus r i2c write buffer [BUF:buffer] to [ADDR:0] status
+serialreadany r serial read until any of [CHARS:;]
+serialhasany b serial has data until any of [CHARS:;]
+btuartreadany r bluetooth uart read until any of [CHARS:;]
+whenuartany h when bluetooth uart receives any of [CHARS:;]`
+    .split("\n")
+    .map((line) => line.split(" "));
+  const moreBlock = ([opcode, kind, ...words]) => {
+    const args = {};
+    const text = words
+      .join(" ")
+      .replace(/\[(\w+):([^\]]*)\]/g, (_, name, rest) => {
+        const menu = /:(\w+Pin)$/.exec(rest);
+        const value = menu ? rest.slice(0, menu.index) : rest;
+        args[name] = {
+          type: Scratch.ArgumentType[/^\d+$/.test(value) ? "NUMBER" : "STRING"],
+          defaultValue: /^\d+$/.test(value) ? Number(value) : value,
+        };
+        if (menu) args[name].menu = menu[1];
+        return `[${name}]`;
+      });
+    return {
+      opcode,
+      text,
+      arguments: args,
+      isEdgeActivated: kind === "h",
+      blockType:
+        Scratch.BlockType[
+          { c: "COMMAND", r: "REPORTER", b: "BOOLEAN", h: "HAT" }[kind]
+        ],
+    };
+  };
+
   class MicrobitPlus {
     constructor(runtime) {
       this._runtime = runtime;
@@ -302,6 +348,43 @@
             text: "point x [X] y [Y]",
             arguments: { ...n("X", 0), ...n("Y", 0) },
           },
+          // MakeCode's led.pointBrightness, led.brightness, led.setDisplayMode
+          // and led.enable (brightness 0..255).
+          {
+            opcode: "pointbrightness",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "point brightness x [X] y [Y]",
+            arguments: { ...n("X", 0), ...n("Y", 0) },
+          },
+          {
+            opcode: "displaybrightness",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "display brightness",
+          },
+          {
+            opcode: "setdisplaymode",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "set display mode to [MODE]",
+            arguments: {
+              MODE: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "greyscale",
+                menu: "displayMode",
+              },
+            },
+          },
+          {
+            opcode: "ledenable",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "led enable [STATE]",
+            arguments: {
+              STATE: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "on",
+                menu: "onoff",
+              },
+            },
+          },
 
           // ── Images (MakeCode's Image) ─────────────────────────────
           // An image is a VALUE: kept in a variable or list, changed pixel
@@ -333,6 +416,23 @@
             opcode: "imagepixel",
             blockType: Scratch.BlockType.BOOLEAN,
             text: "pixel x [X] y [Y] of image [IMAGE]",
+            arguments: { ...n("X", 0), ...n("Y", 0), ...n("IMAGE", 1) },
+          },
+          {
+            opcode: "imagesetbrightness",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "set pixel x [X] y [Y] of image [IMAGE] brightness [BRIGHTNESS]",
+            arguments: {
+              ...n("X", 0),
+              ...n("Y", 0),
+              ...n("IMAGE", 1),
+              ...n("BRIGHTNESS", 255),
+            },
+          },
+          {
+            opcode: "imagebrightness",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "pixel brightness x [X] y [Y] of image [IMAGE]",
             arguments: { ...n("X", 0), ...n("Y", 0), ...n("IMAGE", 1) },
           },
           {
@@ -1101,6 +1201,78 @@
             blockType: Scratch.BlockType.REPORTER,
             text: "last radio text",
           },
+          // MakeCode's radio.onReceivedValue((name, value) => ...); sendValue is
+          // "radio send [KEY] = [VALUE]" above (the name is cut to 8 characters).
+          {
+            opcode: "whenradiokv",
+            blockType: Scratch.BlockType.HAT,
+            isEdgeActivated: true,
+            text: "when radio receives name and value",
+          },
+          {
+            opcode: "radiolastname",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "last radio name",
+          },
+          {
+            opcode: "radiolastvalue",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "last radio value",
+          },
+
+          // ── Loops ────────────────────────────────────────────────
+          // MakeCode's loops.everyInterval(ms, body).
+          "---",
+          {
+            opcode: "everyinterval",
+            blockType: Scratch.BlockType.HAT,
+            isEdgeActivated: true,
+            text: "every [MS] ms",
+            arguments: n("MS", 500),
+          },
+
+          // ── Bluetooth ────────────────────────────────────────────
+          // MakeCode's bluetooth namespace. The simulator has no Bluetooth
+          // stack (nor has MakeCode's), so a call keeps its name and arguments
+          // and does nothing when run; the export writes the same call back.
+          "---",
+          {
+            opcode: "bluetooth",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "bluetooth [NAME] [A1] [A2] [A3] [A4]",
+            arguments: {
+              ...str("NAME", "startUartService"),
+              ...str("A1", ""),
+              ...str("A2", ""),
+              ...str("A3", ""),
+              ...str("A4", ""),
+            },
+          },
+          {
+            opcode: "btuartread",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "bluetooth uart read until [DELIM]",
+            arguments: {
+              DELIM: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "newline",
+                menu: "delimiter",
+              },
+            },
+          },
+          {
+            opcode: "whenuart",
+            blockType: Scratch.BlockType.HAT,
+            isEdgeActivated: true,
+            text: "when bluetooth uart receives [DELIM]",
+            arguments: {
+              DELIM: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "newline",
+                menu: "delimiter",
+              },
+            },
+          },
 
           // ── Connection ───────────────────────────────────────────
           "---",
@@ -1117,9 +1289,811 @@
               },
             },
           },
+
+          // ── Buffers, radio packets, events, data logging ─────────
+          "---",
+          {
+            opcode: "createbuffer",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "create buffer [SIZE]",
+            arguments: {
+              SIZE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 8 },
+            },
+          },
+          {
+            opcode: "bufferlength",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "length of buffer [BUF]",
+            arguments: {
+              BUF: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "buffer",
+              },
+            },
+          },
+          {
+            opcode: "buffernum",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "buffer [BUF] get [FMT] at [OFFSET]",
+            arguments: {
+              BUF: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "buffer",
+              },
+              FMT: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "int32le",
+                menu: "numberFormat",
+              },
+              OFFSET: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
+            },
+          },
+          {
+            opcode: "buffersetnum",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "set buffer [BUF] [FMT] at [OFFSET] to [VALUE]",
+            arguments: {
+              BUF: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "buffer",
+              },
+              FMT: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "int32le",
+                menu: "numberFormat",
+              },
+              OFFSET: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
+              VALUE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
+            },
+          },
+          {
+            opcode: "bufferfill",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "fill buffer [BUF] with [VALUE]",
+            arguments: {
+              BUF: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "buffer",
+              },
+              VALUE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
+            },
+          },
+          {
+            opcode: "bufferslice",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "slice of buffer [BUF] from [OFFSET] length [LENGTH]",
+            arguments: {
+              BUF: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "buffer",
+              },
+              OFFSET: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
+              LENGTH: { type: Scratch.ArgumentType.NUMBER, defaultValue: -1 },
+            },
+          },
+          {
+            opcode: "bufferhex",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "hex of buffer [BUF]",
+            arguments: {
+              BUF: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "buffer",
+              },
+            },
+          },
+          {
+            opcode: "radiosendbuf",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "radio send buffer [BUF]",
+            arguments: {
+              BUF: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "buffer",
+              },
+            },
+          },
+          {
+            opcode: "whenradiobuf",
+            blockType: Scratch.BlockType.HAT,
+            isEdgeActivated: true,
+            text: "when radio receives buffer",
+          },
+          {
+            opcode: "radiolastbuf",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "read last radio buffer",
+          },
+          {
+            opcode: "whenradiopacket",
+            blockType: Scratch.BlockType.HAT,
+            isEdgeActivated: true,
+            text: "when radio receives packet",
+          },
+          {
+            opcode: "radiolasttime",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "read last radio time",
+          },
+          {
+            opcode: "radiowritepkt",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "radio write received packet to serial",
+          },
+          {
+            opcode: "displaymode",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "display mode",
+          },
+          {
+            opcode: "charcode",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "char code of [TEXT] at [INDEX]",
+            arguments: {
+              TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: "abc" },
+              INDEX: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
+            },
+          },
+          {
+            opcode: "fromcharcode",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "char from code [CODE]",
+            arguments: {
+              CODE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 65 },
+            },
+          },
+          {
+            opcode: "showscore",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "show game score",
+          },
+          {
+            opcode: "whenevent",
+            blockType: Scratch.BlockType.HAT,
+            isEdgeActivated: true,
+            text: "when event [SOURCE] [VALUE]",
+            arguments: {
+              SOURCE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1 },
+              VALUE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
+            },
+          },
+          {
+            opcode: "raiseevent",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "raise event [SOURCE] [VALUE]",
+            arguments: {
+              SOURCE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1 },
+              VALUE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
+            },
+          },
+          {
+            opcode: "eventvalue",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "event value",
+          },
+          {
+            opcode: "datalog1",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "log data [K1] = [V1]",
+            arguments: {
+              K1: { type: Scratch.ArgumentType.STRING, defaultValue: "a" },
+              V1: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
+            },
+          },
+          {
+            opcode: "datalog2",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "log data [K1] = [V1] and [K2] = [V2]",
+            arguments: {
+              K1: { type: Scratch.ArgumentType.STRING, defaultValue: "a" },
+              V1: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
+              K2: { type: Scratch.ArgumentType.STRING, defaultValue: "b" },
+              V2: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
+            },
+          },
+          {
+            opcode: "datalog3",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "log data [K1] = [V1] and [K2] = [V2] and [K3] = [V3]",
+            arguments: {
+              K1: { type: Scratch.ArgumentType.STRING, defaultValue: "a" },
+              V1: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
+              K2: { type: Scratch.ArgumentType.STRING, defaultValue: "b" },
+              V2: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
+              K3: { type: Scratch.ArgumentType.STRING, defaultValue: "c" },
+              V3: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
+            },
+          },
+          {
+            opcode: "serialwritetext",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "serial write text [TEXT]",
+            arguments: {
+              TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: "ab" },
+            },
+          },
+          {
+            opcode: "serialwritenum",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "serial write number [NUM]",
+            arguments: {
+              NUM: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
+            },
+          },
+          {
+            opcode: "serialwritebuf",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "serial write buffer [BUF]",
+            arguments: {
+              BUF: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "buffer",
+              },
+            },
+          },
+          {
+            opcode: "serialreadbuf",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "serial read buffer [SIZE]",
+            arguments: {
+              SIZE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1 },
+            },
+          },
+          {
+            opcode: "serialreadstr",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "serial read string",
+          },
+          {
+            opcode: "serialreaduntil",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "serial read until [DELIM]",
+            arguments: {
+              DELIM: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "newline",
+                menu: "delimiter",
+              },
+            },
+          },
+          {
+            opcode: "i2creadbuf",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "i2c read buffer at [ADDR] size [SIZE]",
+            arguments: {
+              ADDR: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
+              SIZE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1 },
+            },
+          },
+          {
+            opcode: "i2cwritebuf",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "i2c write buffer [BUF] to [ADDR]",
+            arguments: {
+              BUF: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "buffer",
+              },
+              ADDR: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
+            },
+          },
+          {
+            opcode: "i2creadnum",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "i2c read [FMT] at [ADDR]",
+            arguments: {
+              FMT: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "int32le",
+                menu: "numberFormat",
+              },
+              ADDR: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
+            },
+          },
+          {
+            opcode: "i2cwritenum",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "i2c write [FMT] [VALUE] to [ADDR]",
+            arguments: {
+              FMT: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "int32le",
+                menu: "numberFormat",
+              },
+              VALUE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
+              ADDR: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
+            },
+          },
+          {
+            opcode: "spixfer",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "spi transfer [VALUE]",
+            arguments: {
+              VALUE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
+            },
+          },
+          {
+            opcode: "spixferbuf",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "spi transfer buffer [BUF] into [INTO]",
+            arguments: {
+              BUF: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "buffer",
+              },
+              INTO: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "buffer",
+              },
+            },
+          },
+          {
+            opcode: "spifreq",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "spi frequency [HZ]",
+            arguments: {
+              HZ: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1000000 },
+            },
+          },
+          {
+            opcode: "spiformat",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "spi format [BITS] mode [MODE]",
+            arguments: {
+              BITS: { type: Scratch.ArgumentType.NUMBER, defaultValue: 8 },
+              MODE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
+            },
+          },
+          {
+            opcode: "spipins",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "spi pins mosi [MOSI] miso [MISO] sck [SCK]",
+            arguments: {
+              MOSI: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "P15",
+                menu: "spiPin",
+              },
+              MISO: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "P14",
+                menu: "spiPin",
+              },
+              SCK: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "P13",
+                menu: "spiPin",
+              },
+            },
+          },
+          {
+            opcode: "sizeofformat",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "size of [FMT]",
+            arguments: {
+              FMT: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "int32le",
+                menu: "numberFormat",
+              },
+            },
+          },
+          {
+            opcode: "bufferfromtext",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "buffer from text [TEXT]",
+            arguments: {
+              TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: "hi" },
+            },
+          },
+          {
+            opcode: "setvolume",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "set speaker volume to [VOL]",
+            arguments: {
+              VOL: { type: Scratch.ArgumentType.NUMBER, defaultValue: 128 },
+            },
+          },
+          {
+            opcode: "getvolume",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "speaker volume",
+          },
+          {
+            opcode: "soundplaying",
+            blockType: Scratch.BlockType.BOOLEAN,
+            text: "sound is playing",
+          },
+          {
+            opcode: "speaker",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "speaker [MODE]",
+            arguments: {
+              MODE: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "on",
+                menu: "onoff",
+              },
+            },
+          },
+          {
+            opcode: "logcols1",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "set log columns [C1]",
+            arguments: {
+              C1: { type: Scratch.ArgumentType.STRING, defaultValue: "a" },
+            },
+          },
+          {
+            opcode: "logcols2",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "set log columns [C1] and [C2]",
+            arguments: {
+              C1: { type: Scratch.ArgumentType.STRING, defaultValue: "a" },
+              C2: { type: Scratch.ArgumentType.STRING, defaultValue: "b" },
+            },
+          },
+          {
+            opcode: "logcols3",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "set log columns [C1] and [C2] and [C3]",
+            arguments: {
+              C1: { type: Scratch.ArgumentType.STRING, defaultValue: "a" },
+              C2: { type: Scratch.ArgumentType.STRING, defaultValue: "b" },
+              C3: { type: Scratch.ArgumentType.STRING, defaultValue: "c" },
+            },
+          },
+          {
+            opcode: "logdelete",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "delete log",
+          },
+          {
+            opcode: "logdeletefull",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "delete log fully",
+          },
+          {
+            opcode: "logmirror",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "log mirror [MODE]",
+            arguments: {
+              MODE: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "on",
+                menu: "onoff",
+              },
+            },
+          },
+          {
+            opcode: "logstamp",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "log timestamp [UNIT]",
+            arguments: {
+              UNIT: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "seconds",
+                menu: "logUnit",
+              },
+            },
+          },
+          {
+            opcode: "analogperiod",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "set analog period of pin [PIN] to [US] us",
+            arguments: {
+              PIN: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "P1",
+                menu: "spiPin",
+              },
+              US: { type: Scratch.ArgumentType.NUMBER, defaultValue: 20000 },
+            },
+          },
+          {
+            opcode: "servopulse",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "servo pulse of pin [PIN] [US] us",
+            arguments: {
+              PIN: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "P1",
+                menu: "spiPin",
+              },
+              US: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1500 },
+            },
+          },
+          {
+            opcode: "pulsein",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "pulse in pin [PIN] [LEVEL] timeout [US]",
+            arguments: {
+              PIN: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "P0",
+                menu: "spiPin",
+              },
+              LEVEL: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "high",
+                menu: "pulseLevel",
+              },
+              US: { type: Scratch.ArgumentType.NUMBER, defaultValue: 2000000 },
+            },
+          },
+          {
+            opcode: "touchmode",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "touch mode of pin [PIN] [MODE]",
+            arguments: {
+              PIN: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "P0",
+                menu: "spiPin",
+              },
+              MODE: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "capacitive",
+                menu: "touchMode",
+              },
+            },
+          },
+          {
+            opcode: "gamelevel",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "game level",
+          },
+          {
+            opcode: "gamelevelup",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "game level up",
+          },
+          {
+            opcode: "gamestopwatch",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "game start stopwatch",
+          },
+          {
+            opcode: "gametime",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "game time",
+          },
+          {
+            opcode: "radiooff",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "radio off",
+          },
+          {
+            opcode: "radioband",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "radio frequency band [BAND]",
+            arguments: {
+              BAND: { type: Scratch.ArgumentType.NUMBER, defaultValue: 7 },
+            },
+          },
+          {
+            opcode: "serialredirect",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "serial redirect tx [TX] rx [RX] baud [BAUD]",
+            arguments: {
+              TX: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "P0",
+                menu: "spiPin",
+              },
+              RX: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "P1",
+                menu: "spiPin",
+              },
+              BAUD: { type: Scratch.ArgumentType.NUMBER, defaultValue: 115200 },
+            },
+          },
+          {
+            opcode: "serialbaud",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "serial baud rate [BAUD]",
+            arguments: {
+              BAUD: { type: Scratch.ArgumentType.NUMBER, defaultValue: 115200 },
+            },
+          },
+          {
+            opcode: "resetboard",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "reset micro:bit",
+          },
+          {
+            opcode: "panicboard",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "panic with code [CODE]",
+            arguments: {
+              CODE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 7 },
+            },
+          },
+          {
+            opcode: "calibratecompass",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "calibrate compass",
+          },
+          {
+            opcode: "accelrange",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "set accelerometer range [G]",
+            arguments: {
+              G: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1 },
+            },
+          },
+          {
+            opcode: "serialhas",
+            blockType: Scratch.BlockType.BOOLEAN,
+            text: "serial has data until [DELIM]",
+            arguments: {
+              DELIM: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "newline",
+                menu: "delimiter",
+              },
+            },
+          },
+          {
+            opcode: "bufferconcat",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "concat buffers [A] and [B]",
+            arguments: {
+              A: { type: Scratch.ArgumentType.STRING, defaultValue: "buffer" },
+              B: { type: Scratch.ArgumentType.STRING, defaultValue: "buffer" },
+            },
+          },
+          {
+            opcode: "radiosendraw",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "radio send raw packet [BUF]",
+            arguments: {
+              BUF: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "buffer",
+              },
+            },
+          },
+          {
+            opcode: "radiolastraw",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "read raw radio packet",
+          },
+          {
+            opcode: "btuartreadbuf",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "bluetooth uart read buffer",
+          },
+          {
+            opcode: "radioraise",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "radio raise event [SOURCE] [VALUE]",
+            arguments: {
+              SOURCE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 2000 },
+              VALUE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1 },
+            },
+          },
+          {
+            opcode: "radiolisten",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "radio listen for events",
+          },
+          {
+            opcode: "logrows",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "log rows from [FROM] count [N]",
+            arguments: {
+              FROM: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
+              N: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1 },
+            },
+          },
+          {
+            opcode: "lograwcount",
+            blockType: Scratch.BlockType.REPORTER,
+            text: "log row count from [FROM]",
+            arguments: {
+              FROM: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
+            },
+          },
+          {
+            opcode: "logwatchfull",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "log raise event when full",
+          },
+          {
+            opcode: "playnotes",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "play notes [TEXT] tempo [BPM] [MODE]",
+            arguments: {
+              TEXT: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "C_D_E",
+              },
+              BPM: { type: Scratch.ArgumentType.NUMBER, defaultValue: 120 },
+              MODE: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "until done",
+                menu: "noteMode",
+              },
+            },
+          },
+          ...MORE_BLOCKS.map(moreBlock),
         ],
         menus: {
+          // MakeCode's NumberFormat (Buffer.getNumber / setNumber).
+          numberFormat: {
+            acceptReporters: false,
+            items: [
+              "int8le",
+              "uint8le",
+              "int16le",
+              "uint16le",
+              "int32le",
+              "uint32le",
+              "float32le",
+              "float64le",
+              "int8be",
+              "uint8be",
+              "int16be",
+              "uint16be",
+              "int32be",
+              "uint32be",
+              "float32be",
+              "float64be",
+            ],
+          },
+          pulseLevel: { acceptReporters: false, items: ["high", "low"] },
+          touchMode: {
+            acceptReporters: false,
+            items: ["capacitive", "resistive"],
+          },
+          noteMode: {
+            acceptReporters: false,
+            items: [
+              "until done",
+              "in background",
+              "looping in background",
+              "forever",
+            ],
+          },
           onoff: { acceptReporters: true, items: ["on", "off"] },
+          spiPin: {
+            acceptReporters: false,
+            items: Array.from({ length: 21 }, (_, i) => `P${i}`),
+          },
+          logUnit: {
+            acceptReporters: false,
+            items: [
+              "none",
+              "milliseconds",
+              "seconds",
+              "minutes",
+              "hours",
+              "days",
+            ],
+          },
+          // MakeCode's Delimiters (serial.delimiters(Delimiters.X)).
+          delimiter: {
+            acceptReporters: false,
+            items: [
+              "newline",
+              "comma",
+              "dollar",
+              "colon",
+              "fullstop",
+              "hash",
+              "carriage return",
+              "space",
+              "tab",
+              "pipe",
+              "semicolon",
+            ],
+          },
+          displayMode: {
+            acceptReporters: false,
+            items: ["black and white", "greyscale"],
+          },
           // AB is MakeCode's Button.AB: both held at once.
           btn: { acceptReporters: false, items: ["A", "B", "AB", "any"] },
           btnEvent: { acceptReporters: false, items: ["pressed", "released"] },
@@ -1259,6 +2233,14 @@
     point() {
       return false;
     }
+    pointbrightness() {
+      return 0;
+    }
+    displaybrightness() {
+      return 255;
+    }
+    setdisplaymode() {}
+    ledenable() {}
 
     // ── Images: pixels are kept (so a program reads back what it set);
     // showing one is the simulator's, as the other display blocks are.
@@ -1281,6 +2263,36 @@
       if (img && x >= 0 && x < 5 && y >= 0 && y < 5) {
         img[y * 5 + x] = Scratch.Cast.toBoolean(args.VALUE);
       }
+    }
+    // MakeCode images hold 0..255 per pixel; the boolean array above is the
+    // lit/unlit view of it, and a brightness map keeps the exact value.
+    imagesetbrightness(args) {
+      const img = this._image(args.IMAGE);
+      const x = Math.round(Number(args.X));
+      const y = Math.round(Number(args.Y));
+      if (img && x >= 0 && x < 5 && y >= 0 && y < 5) {
+        const b = Math.max(
+          0,
+          Math.min(255, Math.round(Number(args.BRIGHTNESS)) || 0)
+        );
+        if (!img.bright) img.bright = {};
+        img.bright[y * 5 + x] = b;
+        img[y * 5 + x] = b > 0;
+      }
+    }
+    imagebrightness(args) {
+      const img = this._image(args.IMAGE);
+      const x = Math.round(Number(args.X));
+      const y = Math.round(Number(args.Y));
+      if (!img || x < 0 || x >= 5 || y < 0 || y >= 5) return 0;
+      const i = y * 5 + x;
+      if (
+        img.bright &&
+        img.bright[i] !== undefined &&
+        img.bright[i] > 0 === img[i]
+      )
+        return img.bright[i];
+      return img[i] ? 255 : 0;
     }
     imagepixel(args) {
       const img = this._image(args.IMAGE);
@@ -1699,6 +2711,25 @@
     radiolaststr() {
       return "";
     }
+    whenradiokv() {
+      return false;
+    }
+    radiolastname() {
+      return "";
+    }
+    radiolastvalue() {
+      return 0;
+    }
+    everyinterval() {
+      return false;
+    }
+    bluetooth() {}
+    btuartread() {
+      return "";
+    }
+    whenuart() {
+      return false;
+    }
     radiorssi() {
       return 0;
     }
@@ -1718,8 +2749,159 @@
     whenconn() {
       return false;
     }
+
+    // ── Buffers, radio packets, events, data logging ────────
+    createbuffer() {
+      return "";
+    }
+    bufferlength() {
+      return 0;
+    }
+    buffernum() {
+      return 0;
+    }
+    buffersetnum() {}
+    bufferfill() {}
+    bufferslice() {
+      return "";
+    }
+    bufferhex() {
+      return "";
+    }
+    radiosendbuf() {}
+    whenradiobuf() {
+      return false;
+    }
+    radiolastbuf() {
+      return "";
+    }
+    whenradiopacket() {
+      return false;
+    }
+    radiolasttime() {
+      return 0;
+    }
+    radiowritepkt() {}
+    logrows() {
+      return "";
+    }
+    lograwcount() {
+      return 0;
+    }
+    logwatchfull() {}
+    playnotes() {}
+    radioraise() {}
+    radiolisten() {}
+    serialhas() {
+      return false;
+    }
+    bufferconcat() {
+      return "";
+    }
+    radiosendraw() {}
+    radiolastraw() {
+      return "";
+    }
+    btuartreadbuf() {
+      return "";
+    }
+    radiooff() {}
+    radioband() {}
+    serialredirect() {}
+    serialbaud() {}
+    resetboard() {}
+    panicboard() {}
+    calibratecompass() {}
+    accelrange() {}
+    analogperiod() {}
+    servopulse() {}
+    pulsein() {
+      return 0;
+    }
+    touchmode() {}
+    gamelevel() {
+      return 0;
+    }
+    gamelevelup() {}
+    gamestopwatch() {}
+    gametime() {
+      return 0;
+    }
+    serialwritetext() {}
+    serialwritenum() {}
+    serialwritebuf() {}
+    serialreadbuf() {
+      return "";
+    }
+    serialreadstr() {
+      return "";
+    }
+    serialreaduntil() {
+      return "";
+    }
+    i2creadbuf() {
+      return "";
+    }
+    i2cwritebuf() {}
+    i2creadnum() {
+      return 0;
+    }
+    i2cwritenum() {}
+    spixfer() {
+      return 0;
+    }
+    spixferbuf() {}
+    spifreq() {}
+    spiformat() {}
+    spipins() {}
+    sizeofformat() {
+      return 0;
+    }
+    bufferfromtext() {
+      return "";
+    }
+    setvolume() {}
+    getvolume() {
+      return 0;
+    }
+    soundplaying() {
+      return false;
+    }
+    speaker() {}
+    logcols1() {}
+    logcols2() {}
+    logcols3() {}
+    logdelete() {}
+    logdeletefull() {}
+    logmirror() {}
+    logstamp() {}
+    displaymode() {
+      return 0;
+    }
+    charcode() {
+      return 0;
+    }
+    fromcharcode() {
+      return "";
+    }
+    showscore() {}
+    whenevent() {
+      return false;
+    }
+    raiseevent() {}
+    eventvalue() {
+      return 0;
+    }
+    datalog1() {}
+    datalog2() {}
+    datalog3() {}
   }
 
+  // The simulator runs the MicroPython these blocks become; here they are stubs.
+  for (const [opcode, kind] of MORE_BLOCKS) {
+    MicrobitPlus.prototype[opcode] = () =>
+      kind === "r" ? "" : kind === "c" ? undefined : false;
+  }
   Scratch.extensions.register(
     new MicrobitPlus(Scratch.vm && Scratch.vm.runtime)
   );

@@ -26,6 +26,7 @@
   "CrispStrobe/ev3_universal",
   "CrispStrobe/ev3_direct",
   "CrispStrobe/circuitcubes",
+  "CrispStrobe/powerfunctions",
 
   "CrispStrobe/arrays",
   "CrispStrobe/circuit",
@@ -39,12 +40,24 @@
   // is their home rather than a copy of it. bitops and devices are contracts
   // rather than conveniences: sb3-creator EMITS bitops_* and devices_*
   // opcodes, and before these existed a generated project naming them fell
-  // through to the sandboxed loader and silently lost its blocks.
+  // through to the sandboxed loader and silently lost its blocks. machine and
+  // z80 (2026-12-19) are the same kind of contract: sb3-creator emits the
+  // machine_* and z80_* bus blocks of its 6502 and Z80 machines.
   "CrispStrobe/bitops",
   "CrispStrobe/devices",
+  "CrispStrobe/machine",
+  "CrispStrobe/z80",
   "CrispStrobe/microbitplus",
   "CrispStrobe/circuitplayground",
   "CrispStrobe/brickwright_tts",
+
+  // Scratch-native ports of MIT-licensed MakeCode extensions (upstream and
+  // commit named in each header; licences in licenses/makecode-extensions.MIT.txt).
+  "CrispStrobe/spriteutils",
+  "CrispStrobe/statusbars",
+  "CrispStrobe/carnival",
+  "CrispStrobe/settingsblocks",
+  "CrispStrobe/neopixel",
   "lab/text",
   "lab/face-sensing",
   "lab/video-sprites",
