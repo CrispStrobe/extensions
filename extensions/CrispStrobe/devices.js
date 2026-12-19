@@ -24,6 +24,24 @@
   // (gearmotor and dc_motor_encoder joined in Lite task B14), so "motor 1"
   // finds a bench's gearmotor too.
   const MOTOR_KINDS = /^(dc_motor|gearmotor|dc_motor_encoder)$/i;
+  const RELAY_KINDS = /^relay$/i;
+  const BUTTON_KINDS = /^(button|pushbutton|switch|tact_switch)$/i;
+  const BINDING_KINDS = {
+    servo: SERVO_KINDS,
+    motor: MOTOR_KINDS,
+    led: /^led/i,
+    button: BUTTON_KINDS,
+    buzzer: /^(buzzer|piezo|speaker)$/i,
+    relay: RELAY_KINDS,
+    pot: /^(pot|potentiometer|trimpot)$/i,
+    sensor:
+      /^(sensor|temp|temperature|ldr|photoresistor|ultrasonic|hcsr04|pir|tilt|flex|force|fsr|dht\d+|ntc|ir)/i,
+    stepper: /^stepper/i,
+  };
+  const PIN_TOKEN_RE =
+    /^(?:[DA]\d{1,2}|GP(?:IO)?\d{1,2}|P[0-7][._][0-7]|P[A-G][0-7])$/i;
+  const ORDINAL_RE =
+    /^(?:(?:auto\s*\(\s*)?#?(\d+)\s*\)?|(?:servo|motor|relay|led|button|buzzer|sensor|display|lcd|oled|tft|device|stepper|pot)\s*#?(\d+))$/i;
 
   // Stubs: blocks with no real C driver.  Hidden from palette, methods
   // still exist so saved projects load.  Remove from this set when a
@@ -33,6 +51,12 @@
   class Devices {
     constructor(runtime) {
       this._runtime = runtime;
+      this._partBindings = new Map();
+      if (this._runtime && typeof this._runtime.on === "function") {
+        this._runtime.on("PROJECT_LOADED", () => {
+          this._partBindings.clear();
+        });
+      }
     }
 
     /** Is the current target a 12T core (STC89)? No PCA, no WS2812. */
@@ -79,6 +103,26 @@
         name: "Devices",
         color1: "#CF6A1D",
         blocks: [
+          // ---- Hardware part declaration ----
+          {
+            opcode: "definepart",
+            blockType: Scratch.BlockType.COMMAND,
+            text: "use [NAME] as [KIND] on pin [PIN]",
+            arguments: {
+              ...str("NAME", "arm"),
+              KIND: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "servo",
+                menu: "partKinds",
+              },
+              PIN: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "D9",
+                menu: "partPins",
+              },
+            },
+          },
+          "---",
           // ---- Commands: real drivers ----
           // Servo and motor: real on 1T-8051 (PCA), AVR (Timer 1/2), Pico (PWM slices).
           // Hidden only on STC89 (no PCA, 0 edges).
@@ -86,23 +130,41 @@
             opcode: "setservo",
             blockType: Scratch.BlockType.COMMAND,
             hideFromPalette: noPCA,
-            text: "set [SERVO] angle to [ANGLE]",
-            arguments: { ...str("SERVO", "servo1"), ...n("ANGLE", 90) },
+            text: "set servo [SERVO] angle to [ANGLE]°",
+            arguments: {
+              SERVO: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "servo1",
+                menu: "servoMenu",
+              },
+              ...n("ANGLE", 90),
+            },
           },
           {
             opcode: "setmotor",
             blockType: Scratch.BlockType.COMMAND,
             hideFromPalette: noPCA,
-            text: "set [MOTOR] speed to [SPEED]",
-            arguments: { ...str("MOTOR", "motor1"), ...n("SPEED", 50) },
+            text: "set motor [MOTOR] speed to [SPEED]",
+            arguments: {
+              MOTOR: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "motor1",
+                menu: "motorMenu",
+              },
+              ...n("SPEED", 50),
+            },
           },
           {
             opcode: "setdirection",
             blockType: Scratch.BlockType.COMMAND,
             hideFromPalette: noPCA,
-            text: "set [MOTOR] direction [DIR]",
+            text: "set motor [MOTOR] direction [DIR]",
             arguments: {
-              ...str("MOTOR", "motor1"),
+              MOTOR: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "motor1",
+                menu: "motorMenu",
+              },
               DIR: {
                 type: Scratch.ArgumentType.STRING,
                 defaultValue: "forward",
@@ -126,13 +188,13 @@
           {
             opcode: "activate",
             blockType: Scratch.BlockType.COMMAND,
-            text: "activate [DEVICE]",
+            text: "activate device [DEVICE]",
             arguments: str("DEVICE", "device1"),
           },
           {
             opcode: "deactivate",
             blockType: Scratch.BlockType.COMMAND,
-            text: "deactivate [DEVICE]",
+            text: "deactivate device [DEVICE]",
             arguments: str("DEVICE", "device1"),
           },
           {
@@ -329,7 +391,7 @@
             opcode: "setrgb",
             blockType: Scratch.BlockType.COMMAND,
             hideFromPalette: STUB,
-            text: "set [LED] colour to R [R] G [G] B [B]",
+            text: "set LED [LED] colour to R [R] G [G] B [B]",
             arguments: {
               ...str("LED", "led1"),
               ...n("R", 255),
@@ -362,22 +424,40 @@
             opcode: "servoangle",
             blockType: Scratch.BlockType.REPORTER,
             hideFromPalette: noPCA,
-            text: "angle of [SERVO]",
-            arguments: str("SERVO", "servo1"),
+            text: "angle of servo [SERVO]",
+            arguments: {
+              SERVO: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "servo1",
+                menu: "servoMenu",
+              },
+            },
           },
           {
             opcode: "motorspeed",
             blockType: Scratch.BlockType.REPORTER,
             hideFromPalette: noPCA,
-            text: "speed of [MOTOR]",
-            arguments: str("MOTOR", "motor1"),
+            text: "speed of motor [MOTOR]",
+            arguments: {
+              MOTOR: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "motor1",
+                menu: "motorMenu",
+              },
+            },
           },
           {
             opcode: "motordirection",
             blockType: Scratch.BlockType.REPORTER,
             hideFromPalette: noPCA,
-            text: "direction of [MOTOR]",
-            arguments: str("MOTOR", "motor1"),
+            text: "direction of motor [MOTOR]",
+            arguments: {
+              MOTOR: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: "motor1",
+                menu: "motorMenu",
+              },
+            },
           },
           {
             opcode: "temperature",
@@ -452,7 +532,7 @@
           {
             opcode: "rfchannel",
             blockType: Scratch.BlockType.COMMAND,
-            text: "set [RADIO] channel to [CHANNEL]",
+            text: "set radio [RADIO] channel to [CHANNEL]",
             arguments: { ...str("RADIO", "radio"), ...n("CHANNEL", 76) },
           },
           {
@@ -470,7 +550,7 @@
           {
             opcode: "rflisten",
             blockType: Scratch.BlockType.COMMAND,
-            text: "set [RADIO] listening [STATE]",
+            text: "set radio [RADIO] listening [STATE]",
             arguments: {
               ...str("RADIO", "radio"),
               STATE: {
@@ -593,6 +673,51 @@
           },
         ],
         menus: {
+          partKinds: {
+            acceptReporters: false,
+            items: [
+              "servo",
+              "motor",
+              "led",
+              "button",
+              "buzzer",
+              "relay",
+              "pot",
+              "sensor",
+              "stepper",
+            ],
+          },
+          partPins: {
+            acceptReporters: true,
+            items: [
+              "auto (#1)",
+              "D2",
+              "D3",
+              "D4",
+              "D5",
+              "D6",
+              "D7",
+              "D8",
+              "D9",
+              "D10",
+              "D11",
+              "D12",
+              "D13",
+              "A0",
+              "A1",
+              "GP0",
+              "GP15",
+              "P1.0",
+            ],
+          },
+          servoMenu: {
+            acceptReporters: true,
+            items: "_servoMenu",
+          },
+          motorMenu: {
+            acceptReporters: true,
+            items: "_motorMenu",
+          },
           dirMenu: {
             acceptReporters: false,
             items: ["forward", "reverse", "brake", "coast"],
@@ -611,10 +736,117 @@
       return b && b.getDeviceState ? b.getDeviceState(String(name)) : null;
     }
 
+    // ---- Hardware part declarations & dynamic menus ----
+    definepart(a) {
+      const name = String(a.NAME ?? "").trim();
+      if (!name) return;
+      const kind = String(a.KIND ?? "servo")
+        .trim()
+        .toLowerCase();
+      const pin = String(a.PIN ?? "").trim();
+      this._partBindings.set(name.toLowerCase(), { name, kind, pin });
+    }
+
+    _normPin(pin) {
+      return String(pin ?? "")
+        .trim()
+        .toUpperCase()
+        .replace(/^PIN[_-]?/, "")
+        .replace(/^P(\d)[_-](\d)$/, "P$1.$2");
+    }
+
+    _isAutoPin(pin) {
+      const s = String(pin ?? "").trim();
+      return !s || /^auto\b/i.test(s);
+    }
+
+    _partPins(board, part) {
+      const pins = [];
+      const seen = new Set();
+      const add = (raw) => {
+        const label = String(raw ?? "").trim();
+        if (!label) return;
+        const norm = this._normPin(label);
+        if (!norm || seen.has(norm)) return;
+        seen.add(norm);
+        pins.push(label);
+      };
+
+      if (part.pin) add(part.pin);
+      if (part.params && part.params.pin) add(part.params.pin);
+      if (Array.isArray(part.pins)) {
+        for (const p of part.pins) add(p);
+      } else if (part.pins && typeof part.pins === "object") {
+        for (const p of Object.values(part.pins)) add(p);
+      }
+
+      const nets =
+        board && typeof board.getNets === "function"
+          ? board.getNets()
+          : board && Array.isArray(board.nets)
+            ? board.nets
+            : [];
+      for (const net of nets || []) {
+        const terminals = Array.isArray(net.terminals) ? net.terminals : [];
+        if (!terminals.some((t) => t && t.part === part.id)) continue;
+        for (const t of terminals) {
+          if (!t || t.part === part.id) continue;
+          const term = String(t.terminal ?? "").trim();
+          if (PIN_TOKEN_RE.test(term)) add(term);
+        }
+        const netName = String(net.name ?? "").trim();
+        if (PIN_TOKEN_RE.test(netName)) add(netName);
+        const netId = String(net.id ?? "").trim();
+        if (PIN_TOKEN_RE.test(netId)) add(netId);
+      }
+      return pins;
+    }
+
+    _partMenu(bindingKind, kindRe, fallbackId) {
+      const items = [];
+      const seen = new Set();
+      for (const binding of this._partBindings.values()) {
+        if (binding.kind !== bindingKind) continue;
+        const key = binding.name.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const label =
+          binding.pin && !this._isAutoPin(binding.pin)
+            ? `${binding.name} (${binding.pin})`
+            : binding.name;
+        items.push({ text: label, value: binding.name });
+      }
+      const b = this._board();
+      if (b && Array.isArray(b.parts)) {
+        for (const part of b.parts) {
+          if (!kindRe.test(String(part.kind || ""))) continue;
+          const key = String(part.id).toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const pins = this._partPins(b, part);
+          const label = pins.length ? `${part.id} (${pins[0]})` : part.id;
+          items.push({ text: label, value: part.id });
+        }
+      }
+      if (!items.length) {
+        items.push({ text: fallbackId, value: fallbackId });
+      }
+      return items;
+    }
+
+    _servoMenu() {
+      return this._partMenu("servo", SERVO_KINDS, "servo1");
+    }
+
+    _motorMenu() {
+      return this._partMenu("motor", MOTOR_KINDS, "motor1");
+    }
+
     // ---- Commands (real) ----
-    // Servos and motors are addressed like displays: by exact part id, or by
-    // ordinal within their family ("servo 1" is the first servo on the
-    // bench), which is how the dialect and the C drivers number them.
+    // Servos and motors are addressed like displays: by declared alias, exact
+    // part id, wired pin, or ordinal within their family ("servo 1" is the
+    // first servo on the bench), which is how the dialect and the C drivers
+    // number them.
     setservo(a) {
       const b = this._board();
       if (b && b.setDeviceControl)
@@ -645,39 +877,100 @@
     setrelay(a) {
       const b = this._board();
       if (b && b.setDeviceControl)
-        b.setDeviceControl(a.RELAY, "state", a.STATE === "on" ? 1 : 0);
+        b.setDeviceControl(
+          this._device(a.RELAY, RELAY_KINDS),
+          "state",
+          a.STATE === "on" ? 1 : 0
+        );
+    }
+    _matchPin(board, family, pinStr) {
+      const target = this._normPin(pinStr);
+      if (!target) return null;
+      const found = family.find((p) =>
+        this._partPins(board, p).some((pin) => this._normPin(pin) === target)
+      );
+      return found ? found.id : null;
+    }
+    _matchOrdinal(str, family) {
+      const m = ORDINAL_RE.exec(String(str ?? "").trim());
+      if (!m) return null;
+      const n = parseInt(m[1] || m[2], 10);
+      if (!Number.isFinite(n) || n < 1) return null;
+      return family[n - 1] ? family[n - 1].id : null;
     }
     /**
-     * Resolve a display reference to a real part id.
+     * Resolve a device/display reference to a real part id.
      *
-     * The dialect addresses displays by ORDINAL - "oled print on 1" - while the
-     * board looks parts up by exact id. A circuit's part is called OLED or LCD,
-     * never "1", so every display verb refused with "no such part" and nothing
-     * was ever drawn. That was true of the shipped lcd verbs too, not only the
-     * new oled/tft ones.
+     * Resolution priority:
+     *   1. Declared `definepart` alias (bound pin if non-auto, else exact id / family ordinal)
+     *   2. Exact breadboard part ID ("servo1")
+     *   3. Direct pin match ("D9", "GP15", "P1.0") against wired parts of matching kind
+     *   4. Family ordinal ("1", "servo 1" -> 1st part of matching kind)
      *
-     * Resolution is PER FAMILY, not "the Nth display": a bench carrying both an
-     * LCD and an OLED must send lcd verbs to the LCD and oled verbs to the OLED.
-     * An exact part id still wins, so naming a part keeps working.
+     * The dialect addresses displays/actuators by ORDINAL - "oled print on 1" -
+     * while the board looks parts up by exact id. Resolution is PER FAMILY, not
+     * "the Nth display": a bench carrying both an LCD and an OLED must send lcd
+     * verbs to the LCD and oled verbs to the OLED.
      */
     _device(ref, kinds) {
       const b = this._board();
-      const s = String(ref);
+      const s = String(ref ?? "").trim();
       if (!b || !Array.isArray(b.parts)) return s;
+      const familyFor = (kindRe) =>
+        kindRe
+          ? b.parts.filter((p) => kindRe.test(String(p.kind || "")))
+          : b.parts;
+      const family = familyFor(kinds);
+
+      // 1. Declared definepart alias
+      const binding = this._partBindings.get(s.toLowerCase());
+      if (binding) {
+        const bindKinds = kinds || BINDING_KINDS[binding.kind] || null;
+        const bindFamily = familyFor(bindKinds);
+        if (binding.pin && !this._isAutoPin(binding.pin)) {
+          const byPin = this._matchPin(b, bindFamily, binding.pin);
+          if (byPin) return byPin;
+        }
+        const exactBind =
+          b.parts.find((p) => p.id === binding.name) ||
+          b.parts.find(
+            (p) => p.id.toLowerCase() === binding.name.toLowerCase()
+          );
+        if (exactBind) return exactBind.id;
+        if (this._isAutoPin(binding.pin) && bindKinds) {
+          const byOrd = this._matchOrdinal(binding.pin || "1", bindFamily);
+          if (byOrd) return byOrd;
+          if (bindFamily[0]) return bindFamily[0].id;
+        }
+      }
+
+      // 2. Exact breadboard part ID
       if (b.parts.some((p) => p.id === s)) return s;
-      const n = parseInt(s, 10);
-      if (!Number.isFinite(n) || n < 1) return s;
-      const family = b.parts.filter((p) => kinds.test(String(p.kind || "")));
-      return family[n - 1] ? family[n - 1].id : s;
+
+      // 3. Direct pin match against wired parts of matching kind
+      if (PIN_TOKEN_RE.test(s)) {
+        const byPin = this._matchPin(b, family, s);
+        if (byPin) return byPin;
+      }
+
+      // 4. Family ordinal ("1", "servo 1", "servo1" -> 1st part of kind)
+      if (kinds) {
+        const byOrd = this._matchOrdinal(s, family);
+        if (byOrd) return byOrd;
+      }
+
+      return s;
     }
 
     activate(a) {
       const b = this._board();
-      if (b && b.setDeviceControl) b.setDeviceControl(a.DEVICE, "state", 1);
+      if (b && b.setDeviceControl)
+        b.setDeviceControl(this._device(a.DEVICE, null), "state", 1);
     }
     deactivate(a) {
       const b = this._board();
-      if (b && b.setDeviceControl) b.setDeviceControl(a.DEVICE, "state", 0);
+      if (b && b.setDeviceControl)
+        b.setDeviceControl(this._device(a.DEVICE, null), "state", 0);
     }
     lcdprint(a) {
       const b = this._board();
@@ -802,7 +1095,9 @@
       ]);
     }
     _neopixelChain(board, ref) {
-      const parts = (board.parts || []).filter((part) => part.kind === "neopixel");
+      const parts = (board.parts || []).filter(
+        (part) => part.kind === "neopixel"
+      );
       const ids = new Set(parts.map((part) => part.id));
       const next = new Map();
       const previous = new Set();
@@ -837,7 +1132,12 @@
       for (const id of this._neopixelChain(b, a.STRIP)) {
         const count = b.getDeviceState(id)?.pixels?.length || 0;
         if (pixel < count) {
-          b.setDeviceControl(id, "neopixel", [pixel, num(a.R), num(a.G), num(a.B)]);
+          b.setDeviceControl(id, "neopixel", [
+            pixel,
+            num(a.R),
+            num(a.G),
+            num(a.B),
+          ]);
           return;
         }
         pixel -= count;
@@ -887,12 +1187,15 @@
       const board = this._board();
       const name = String(a.SENSOR);
       const part = this._runtime?.stc?.parts?.find(
-        (p) => p.type === "hcsr04" && p.name.toLowerCase() === name.toLowerCase()
+        (p) =>
+          p.type === "hcsr04" && p.name.toLowerCase() === name.toLowerCase()
       );
       const id = part?.name ?? this._device(name, /^ultrasonic$/);
-      if (board?.measureUltrasonic && (part || board.parts.some(
-        (p) => p.id === id && p.kind === "ultrasonic"
-      ))) {
+      if (
+        board?.measureUltrasonic &&
+        (part ||
+          board.parts.some((p) => p.id === id && p.kind === "ultrasonic"))
+      ) {
         const pin = (role) => role.where ?? `P${role.port}.${role.bit}`;
         const pins = part && { trig: pin(part.trig), echo: pin(part.echo) };
         const width = board.measureUltrasonic(id, pins);
@@ -1121,7 +1424,7 @@
 
     // ---- Booleans (real) ----
     pressed(a) {
-      const st = this._state(a.BUTTON);
+      const st = this._state(this._device(a.BUTTON, BUTTON_KINDS));
       return !!(st && st.pressed);
     }
     above(a) {
