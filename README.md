@@ -139,7 +139,7 @@ extensions/
   CrispStrobe/
     ev3dev_py_transpile.js   ← the ev3dev extension (what the editor loads)
     ev3_bridge.py            ← the on-brick HTTP/HTTPS server
-    ev3_universal.js         ← alternative EV3 extension (ScratchLink/Serial/HTTP/Bridge)
+    ev3_universal.js         ← EV3 extension (Wi-Fi Direct/ScratchLink/Serial/HTTP/Bridge)
     ev3_direct.js            ← direct-command EV3 extension
     legoboost_universal.js   ← LEGO Boost
     lego_wedo2_universal.js  ← LEGO WeDo 2.0
@@ -150,6 +150,20 @@ extensions/
 images/CrispStrobe/<id>.png  ← gallery thumbnails (600×300)
 generated-metadata/          ← built by `npm run build`
 ```
+
+## EV3 Wi-Fi Direct
+
+In the universal EV3 extension, choose **EV3 Wi-Fi Direct (TCP 5555)** and
+use **connect** with the brick's address, for example `192.168.1.42`. An
+optional port and serial number can be supplied as `192.168.1.42:5555#001653ABCDEF`.
+Enclose an IPv6 address in brackets. An empty field uses the configured EV3 IP.
+
+A host with `runtime.openEv3Wifi` handles the LEGO unlock and exchanges framed
+commands. CrispWright asks for approval before opening the native connection.
+Declining ends that attempt. Hosts with `openTcpSocket` use the raw TCP handshake.
+Browsers without either hook need a separate WebSocket-to-EV3 relay. An explicit
+`ws://` or `wss://` URL selects that relay on any host. The ev3dev HTTP server
+in `ev3_bridge.py` uses a different protocol.
 
 ## Developing / publishing changes
 

@@ -1286,167 +1286,187 @@
     }
   }
 
-  /**
-   * EV3 Direct Wi-Fi (TCP 5555) Backend / Bridge Helper.
-   *
-   * Connects either via a native host TCP hook (`runtime.openTcpSocket` in
-   * Brickwright desktop/iPad) or via a local WebSocket-to-TCP 5555 relay
-   * (`ev3_bridge.py` / helper endpoint), performing the LEGO EV3 Wi-Fi
-   * `GET /target?sn=... VMTP1.0` unlock handshake when talking to raw TCP 5555.
-   */
+  // Wi-Fi Direct accepts host[:port][#serial] or an explicit WebSocket relay.
+  // IPv6 literals are bracketed so the optional port is unambiguous.
+  function wifiTarget(param, defaultIP) {
+    const target = String(param ?? "").trim() || defaultIP;
+    if (/^wss?:\/\//i.test(target)) return { relayUrl: target };
+    const match =
+      /^(?:\[([a-f0-9:.]+)\]|([a-z0-9_.-]+))(?::(\d{1,5}))?(?:#([a-z0-9]{1,32}))?$/i.exec(
+        target
+      );
+    if (!match) return null;
+    const ip = match[1] || match[2];
+    const port = match[3] ? Number(match[3]) : BW_ESP32_GATT.EV3_WIFI_TCP_PORT;
+    if (ip.length > 253 || !port || port > 65535) return null;
+    return { ip, port, serial: match[4] || "001653000000" };
+  }
+
+  // Raw TCP hosts may deliver the unlock banner in fragments, together
+  // with the first binary frame, or strip it themselves.
+  function wifiReceiver(receive) {
+    let banner = [];
+    const prefix = "Accept:EV3";
+    return (chunk) => {
+      let bytes = new Uint8Array(chunk);
+      if (banner) {
+        for (let i = 0; i < bytes.length; i++) {
+          const n = banner.length;
+          if (n < prefix.length && bytes[i] !== prefix.charCodeAt(n)) {
+            bytes = new Uint8Array([...banner, ...bytes.subarray(i)]);
+            banner = null;
+            break;
+          }
+          banner.push(bytes[i]);
+          if (
+            bytes[i] === 10 &&
+            (banner[n - 1] === 10 ||
+              (banner[n - 1] === 13 && banner[n - 2] === 10))
+          ) {
+            banner = null;
+            bytes = bytes.subarray(i + 1);
+            break;
+          }
+          if (banner.length >= 128)
+            throw new Error("Invalid EV3 unlock banner");
+        }
+        if (banner) return;
+      }
+      if (bytes.length) receive(bytes);
+    };
+  }
+
   class EV3WiFi5555Backend {
-    constructor(runtime, onConnect, onMessage, onDisconnect = () => {}) {
+    constructor(runtime, onConnect, onMessage, onDisconnect) {
       this.runtime = runtime;
       this._onConnect = onConnect;
       this._onMessage = onMessage;
       this._onDisconnect = onDisconnect;
       this.connected = false;
-      this.tcpSocket = null;
-      this.ws = null;
-      this.ev3IP = "192.168.178.50";
-      this.ev3Port = BW_ESP32_GATT.EV3_WIFI_TCP_PORT;
-      this.serial = "001653000000";
+      this.closed = false;
+      this.socket = null;
     }
 
-    async connect(config = {}) {
-      const {
-        ip = this.ev3IP,
-        port = BW_ESP32_GATT.EV3_WIFI_TCP_PORT,
-        serial = this.serial,
-        bridgeHost = "localhost",
-        bridgePort = 8080,
-        bridgeSsl = false,
-        relayUrl = null,
-      } = config;
-      this.ev3IP = ip;
-      this.ev3Port = port;
-      this.serial = serial;
-
-      const openTcp =
-        (this.runtime && this.runtime.openTcpSocket) ||
-        (typeof Scratch !== "undefined" && Scratch.openTcpSocket);
-
-      // Path 1: Native host TCP socket (Brickwright / Electron / iOS)
-      if (typeof openTcp === "function") {
-        try {
-          const sock = await openTcp(this.ev3IP, this.ev3Port);
-          this.tcpSocket = sock;
-          if (sock.onData) {
-            sock.onData((chunk) => {
-              const bytes =
-                chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
-              // Ignore the ASCII `Accept:EV340\r\n\r\n` unlock banner if present
-              if (
-                bytes.length >= 12 &&
-                bytes[0] === 0x41 &&
-                bytes[1] === 0x63 &&
-                bytes[2] === 0x63
-              ) {
-                const idx = bytes.indexOf(0x0a);
-                const rest =
-                  idx >= 0 && idx + 3 < bytes.length
-                    ? bytes.slice(idx + 3)
-                    : null;
-                if (rest && rest.length > 0) this._onMessage(rest);
-                return;
-              }
-              if (bytes.length > 0) this._onMessage(bytes);
-            });
+    async connect({ ip, port, serial, relayUrl, bridge }) {
+      try {
+        if (relayUrl) return await this._relay(relayUrl);
+        if (typeof this.runtime?.openEv3Wifi === "function") {
+          // The native host owns the unlock and reads one complete reply
+          // per exchange. Keep the handle even while permission is pending.
+          this.socket = this.runtime.openEv3Wifi({
+            host: ip,
+            port,
+            serial,
+            onClose: () => this.disconnect(),
+          });
+          // The native command can take up to 3 s each for write, header
+          // and body. A timeout retires the queue as well as this request.
+          this.replyTimeoutMs = 10000;
+          await this.socket.ready;
+        } else {
+          const owner =
+            typeof this.runtime?.openTcpSocket === "function"
+              ? this.runtime
+              : Scratch;
+          if (typeof owner.openTcpSocket !== "function") {
+            const proto = bridge.ssl ? "wss" : "ws";
+            return await this._relay(
+              `${proto}://${bridge.host}:${bridge.port}/tcp?host=${encodeURIComponent(ip)}&port=${port}&sn=${serial}`
+            );
           }
-          if (sock.onClose) {
-            sock.onClose(() => {
-              this.connected = false;
-              this._onDisconnect(this);
-            });
+          const sock = await owner.openTcpSocket(ip, port);
+          if (this.closed) {
+            await sock.close();
+            return false;
           }
-          await sock.write(buildEv3WiFiUnlockHandshake(this.serial));
-          this.connected = true;
-          log.info(
-            `EV3WiFi5555Backend: Connected directly to ${this.ev3IP}:${this.ev3Port}`
-          );
-          this._onConnect();
-          return true;
-        } catch (e) {
-          log.error("EV3WiFi5555Backend: Native TCP connect failed", e);
-          this.disconnect();
-          return false;
+          this.socket = sock;
+          const receive = wifiReceiver((data) => this._onMessage(data));
+          sock.onData?.((chunk) => {
+            if (this.closed) return;
+            try {
+              receive(chunk);
+            } catch (e) {
+              this.disconnect();
+            }
+          });
+          sock.onClose?.(() => this.disconnect());
+          await sock.write(buildEv3WiFiUnlockHandshake(serial));
         }
+        if (this.closed) return false;
+        this.connected = true;
+        this._onConnect();
+        return true;
+      } catch (e) {
+        log.error("EV3 Wi-Fi connection failed", e);
+        this.disconnect();
+        return false;
       }
+    }
 
-      // Path 2: Browser WebSocket-to-TCP 5555 bridge helper
-      const proto = bridgeSsl ? "wss" : "ws";
-      const wsUrl =
-        relayUrl ||
-        `${proto}://${bridgeHost}:${bridgePort}/tcp?host=${encodeURIComponent(this.ev3IP)}&port=${this.ev3Port}&sn=${encodeURIComponent(this.serial)}`;
-      log.info("EV3WiFi5555Backend: Connecting via TCP-5555 relay", wsUrl);
-
-      return await new Promise((resolve) => {
-        try {
-          // eslint-disable-next-line extension/check-can-fetch -- talks to user-configured local bridge/brick endpoint set explicitly via a block; canFetch's prompt is UX-degrading and redundant here
-          this.ws = new WebSocket(wsUrl);
-          this.ws.binaryType = "arraybuffer";
-          this.ws.onopen = () => {
-            this.connected = true;
-            this._onConnect();
-            resolve(true);
-          };
-          this.ws.onmessage = (e) => {
-            if (e.data instanceof ArrayBuffer) {
-              const data = new Uint8Array(e.data);
-              if (data.length > 0) this._onMessage(data);
-            }
-          };
-          this.ws.onerror = () => {
-            this.connected = false;
-            resolve(false);
-          };
-          this.ws.onclose = () => {
-            this.connected = false;
-            this._onDisconnect(this);
-          };
-          setTimeout(() => {
-            if (!this.connected) {
-              if (this.ws) this.ws.close();
-              resolve(false);
-            }
-          }, 5000);
-        } catch (e) {
-          log.error("EV3WiFi5555Backend: Relay connection failed", e);
-          resolve(false);
-        }
+    _relay(url) {
+      return new Promise((resolve) => {
+        // eslint-disable-next-line extension/check-can-fetch -- explicitly configured EV3 WebSocket bridge
+        const ws = new WebSocket(url);
+        this.socket = ws;
+        ws.binaryType = "arraybuffer";
+        const timer = setTimeout(() => this.disconnect(), 5000);
+        this.finishOpening = (ok) => {
+          clearTimeout(timer);
+          this.finishOpening = null;
+          resolve(ok);
+        };
+        ws.onopen = () => {
+          if (this.closed || this.connected) return;
+          this.connected = true;
+          this._onConnect();
+          this.finishOpening(true);
+        };
+        ws.onmessage = (e) => {
+          if (
+            this.connected &&
+            e.data instanceof ArrayBuffer &&
+            e.data.byteLength
+          )
+            this._onMessage(new Uint8Array(e.data));
+        };
+        ws.onerror = ws.onclose = () => this.disconnect();
       });
     }
 
-    send(data) {
-      if (!this.connected) {
-        log.warn("EV3WiFi5555Backend: Not connected, cannot send");
+    async send(data) {
+      if (!this.connected) return false;
+      try {
+        const sock = this.socket;
+        if (sock.exchange) {
+          const reply = await sock.exchange(data);
+          if (this.connected && reply?.length) this._onMessage(reply);
+        } else if (sock.write) {
+          await sock.write(data);
+        } else {
+          if (sock.readyState !== WebSocket.OPEN)
+            throw new Error("EV3 relay is closed");
+          sock.send(data);
+        }
+        return this.connected;
+      } catch (e) {
+        this.disconnect();
         return false;
       }
-      if (this.tcpSocket && typeof this.tcpSocket.write === "function") {
-        this.tcpSocket.write(data);
-        return true;
-      }
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(data);
-        return true;
-      }
-      return false;
     }
 
-    disconnect() {
+    async disconnect() {
+      if (this.closed) return;
+      this.closed = true;
       this.connected = false;
-      if (this.tcpSocket && typeof this.tcpSocket.close === "function") {
-        try {
-          this.tcpSocket.close();
-        } catch (e) {}
+      this.finishOpening?.(false);
+      this._onDisconnect(this);
+      const sock = this.socket;
+      this.socket = null;
+      try {
+        await sock?.close?.();
+      } catch (e) {
+        log.warn("EV3 Wi-Fi close failed", e);
       }
-      this.tcpSocket = null;
-      if (this.ws) {
-        try {
-          this.ws.close();
-        } catch (e) {}
-      }
-      this.ws = null;
     }
 
     isConnected() {
@@ -3712,30 +3732,21 @@
           this.backend?.device === device;
         return await this.backend.connect(param || null);
       } else if (this.mode === "wifi5555") {
-        this.backend = new EV3WiFi5555Backend(
+        const target = wifiTarget(param, this.ev3IP);
+        if (!target) return false;
+        const previous = this.backend;
+        if (previous) {
+          this._retireBackend(previous);
+          previous.disconnect();
+        }
+        const backend = new EV3WiFi5555Backend(
           this.runtime,
           () => this._onConnect(),
           (data) => this._onMessage(data),
-          (backend) => this._retireBackend(backend)
+          (socket) => this._retireBackend(socket)
         );
-        const cfg = {
-          ip: this.ev3IP,
-          port: BW_ESP32_GATT.EV3_WIFI_TCP_PORT,
-          bridgeHost: this.bridgeConfig.host,
-          bridgePort: this.bridgeConfig.port,
-          bridgeSsl: this.bridgeConfig.ssl,
-        };
-        if (typeof param === "string" && param.trim()) {
-          const trimmed = param.trim();
-          if (trimmed.startsWith("ws://") || trimmed.startsWith("wss://")) {
-            cfg.relayUrl = trimmed;
-          } else {
-            const [paramIP, paramPort] = trimmed.split(":");
-            cfg.ip = paramIP;
-            if (paramPort) cfg.port = parseInt(paramPort, 10);
-          }
-        }
-        return await this.backend.connect(cfg);
+        this.backend = backend;
+        return await backend.connect({ ...target, bridge: this.bridgeConfig });
       }
 
       return false;
@@ -3901,8 +3912,15 @@
       if (packet.length < 3) return;
       const count = packet[0] | (packet[1] << 8);
       const type = packet[2];
-      if (type === 0x02 || type === 0x04) {
-        this._settleRequest(count, packet.slice(3));
+      if (type === 0x04) {
+        this._settleRequest(count, null);
+      } else if (type === 0x02) {
+        const request = this.pendingRequests.get(count);
+        if (request)
+          this._settleRequest(
+            count,
+            packet.length >= 3 + request.globalAlloc ? packet.slice(3) : null
+          );
       }
     }
 
@@ -3953,8 +3971,9 @@
           const timer = setTimeout(() => {
             log.warn("EV3Peripheral: Request timeout", count);
             this._settleRequest(count, null);
-          }, 1000);
-          this.pendingRequests.set(count, { resolve, timer });
+            if (backend.replyTimeoutMs) backend.disconnect();
+          }, backend.replyTimeoutMs || 1000);
+          this.pendingRequests.set(count, { resolve, timer, globalAlloc });
         });
       }
 

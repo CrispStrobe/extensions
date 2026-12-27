@@ -1113,3 +1113,248 @@ for (const kind of ["rcx", "nxt"]) {
     }
   );
 }
+
+async function wifiBrick(runtime, globals = {}) {
+  const { extension } = loadExtensionFile("ev3_universal.js", {
+    runtime,
+    globals,
+  });
+  await extension.setMode({ MODE: "wifi5555" });
+  return extension;
+}
+
+function sensorReply(frame, value) {
+  const reply = Buffer.from([7, 0, frame[2], frame[3], 2, 0, 0, 0, 0]);
+  reply.writeFloatLE(value, 5);
+  return reply;
+}
+
+test("ev3: native Wi-Fi owns the handshake and exchanges complete frames", async () => {
+  let closed = 0;
+  let frames = 0;
+  const brick = await wifiBrick({
+    openTcpSocket() {
+      assert.fail("raw TCP should not run");
+    },
+    openEv3Wifi({ host, port, serial }) {
+      assert.deepEqual([host, port, serial], ["::1", 5556, "001653ABCDEF"]);
+      return {
+        ready: Promise.resolve(),
+        close() {
+          closed++;
+        },
+        exchange(frame) {
+          frames++;
+          assert.equal(frame[4], 0);
+          return sensorReply(frame, 41.25);
+        },
+      };
+    },
+  });
+  assert.equal(await brick.connect({ PARAM: "[::1]:5556#001653ABCDEF" }), true);
+  assert.equal(await brick.ev3.getSensor(0, 0, 0), 41.25);
+  await brick.disconnect();
+  assert.deepEqual([frames, closed], [1, 1]);
+});
+
+test("ev3: invalid targets never reach a host, denied native connection never falls through", async () => {
+  let native = 0,
+    raw = 0,
+    relay = 0;
+  const brick = await wifiBrick(
+    {
+      openEv3Wifi() {
+        native++;
+        return { ready: Promise.reject(new Error("denied")) };
+      },
+      openTcpSocket() {
+        raw++;
+      },
+    },
+    {
+      WebSocket: class {
+        constructor() {
+          relay++;
+          throw new Error();
+        }
+      },
+    }
+  );
+  for (const param of [
+    "brick:0",
+    "brick:5555x",
+    "brick:65536",
+    "brick:",
+    "brick#bad serial",
+    "example.org/path",
+    "https://host",
+  ]) {
+    assert.equal(await brick.connect({ PARAM: param }), false, param);
+  }
+  assert.equal(native, 0);
+  assert.equal(await brick.connect({ PARAM: "brick.local" }), false);
+  assert.deepEqual([native, raw, relay], [1, 0, 0]);
+  assert.equal(brick.ev3.backend, null);
+});
+
+test("ev3: delayed raw TCP connection closes on replacement and cannot send an unlock", async () => {
+  let finish,
+    closed = 0,
+    writes = 0;
+  const brick = await wifiBrick({
+    openTcpSocket(host) {
+      assert.equal(this, brick.runtime);
+      if (host === "old")
+        return new Promise((resolve) => {
+          finish = resolve;
+        });
+      return {
+        write() {
+          writes++;
+        },
+        close() {},
+      };
+    },
+  });
+  const old = brick.connect({ PARAM: "old" });
+  assert.equal(await brick.connect({ PARAM: "new" }), true);
+  finish({
+    close() {
+      closed++;
+    },
+    write() {
+      writes++;
+    },
+  });
+  assert.equal(await old, false);
+  assert.deepEqual([closed, writes], [1, 1]);
+  assert.equal(brick.isConnected(), true);
+  await brick.disconnect();
+});
+
+test("ev3: fragmented TCP unlock plus partial sensor reply, stale close, failed write", async () => {
+  const sockets = [];
+  const brick = await wifiBrick({
+    openTcpSocket() {
+      const socket = {
+        onClose(fn) {
+          this.drop = fn;
+        },
+        onData(fn) {
+          this.receive = fn;
+        },
+        async write(bytes) {
+          if (bytes[0] === 71) this.receive(Buffer.from("Acc"));
+          else if (sockets.length === 1) {
+            const reply = sensorReply(bytes, 42);
+            this.receive(Buffer.from("ept:EV340\r"));
+            this.receive(
+              Buffer.concat([Buffer.from("\n\r\n"), reply.subarray(0, 3)])
+            );
+            this.receive(reply.subarray(3));
+          } else throw new Error("offline");
+        },
+        close() {},
+      };
+      sockets.push(socket);
+      return socket;
+    },
+  });
+  assert.equal(await brick.connect({ PARAM: "brick" }), true);
+  assert.equal(await brick.ev3.getSensor(0, 0, 0), 42);
+  await brick.connect({ PARAM: "new" });
+  sockets[0].drop();
+  sockets[0].receive(Buffer.from([0xff, 0xff]));
+  assert.equal(brick.ev3.readBuffer.length, 0);
+  assert.equal(brick.isConnected(), true);
+  assert.equal(await brick.ev3.getSensor(0, 0, 0), 0);
+  assert.equal(brick.isConnected(), false);
+  assert.equal(brick.ev3.pendingRequests.size, 0);
+});
+
+test("ev3: explicit relay takes precedence, settles early close and ignores late open", async () => {
+  let ws;
+  const brick = await wifiBrick(
+    {
+      openEv3Wifi() {
+        assert.fail();
+      },
+    },
+    {
+      WebSocket: class {
+        constructor(url) {
+          this.url = url;
+          ws = this;
+        }
+        close() {
+          this.onclose();
+        }
+      },
+    }
+  );
+  const result = brick.connect({ PARAM: "wss://my.example/bridge" });
+  assert.equal(ws.url, "wss://my.example/bridge");
+  ws.onclose();
+  assert.equal(await result, false);
+  ws.onopen();
+  assert.equal(brick.isConnected(), false);
+});
+
+test("ev3: browser relay preserves configured host, SSL, serial and binary data", async () => {
+  let ws;
+  const brick = await wifiBrick(
+    {},
+    {
+      ArrayBuffer,
+      WebSocket: class {
+        static OPEN = 1;
+        constructor(url) {
+          this.url = url;
+          ws = this;
+          this.readyState = 1;
+        }
+        send(data) {
+          this.onmessage({
+            data: Uint8Array.from(sensorReply(data, 19)).buffer,
+          });
+        }
+        close() {
+          this.onclose();
+        }
+      },
+    }
+  );
+  brick.setBridgeHost({ URL: "relay.local" });
+  brick.setBridgePort({ PORT: "8899" });
+  brick.enableBridgeSSL();
+  const result = brick.connect({ PARAM: "brick.local#ABC123" });
+  assert.equal(
+    ws.url,
+    "wss://relay.local:8899/tcp?host=brick.local&port=5555&sn=ABC123"
+  );
+  ws.onopen();
+  assert.equal(await result, true);
+  assert.equal(await brick.ev3.getSensor(0, 0, 0), 19);
+  ws.onerror();
+  assert.equal(brick.isConnected(), false);
+});
+
+test("ev3: short and error replies settle without reading a nonexistent float", async () => {
+  for (const type of [2, 4]) {
+    const brick = await wifiBrick({
+      openEv3Wifi() {
+        return {
+          ready: Promise.resolve(),
+          exchange(data) {
+            return Uint8Array.from([3, 0, data[2], data[3], type]);
+          },
+          close() {},
+        };
+      },
+    });
+    await brick.connect({ PARAM: "brick" });
+    assert.equal(await brick.ev3.getSensor(0, 0, 0), 0);
+    assert.equal(brick.ev3.pendingRequests.size, 0);
+    await brick.disconnect();
+  }
+});
