@@ -151,6 +151,21 @@ images/CrispStrobe/<id>.png  ← gallery thumbnails (600×300)
 generated-metadata/          ← built by `npm run build`
 ```
 
+## EV3 connection selection
+
+Automatic discovery tries an authorised serial port, Scratch Link, the WebSocket
+bridge and HTTP in order. It never opens a browser chooser. The **connection mode**
+reporter stays empty until a connection is established. **Disconnect** also cancels
+discovery in progress.
+
+With more than one device, select a connection mode before using **connect**.
+
+- In **Web Serial**, enter `choose` in the connect block to pick a different
+  port. Start it with a user gesture so the browser can open the chooser.
+- In **Scratch Link**, enter `name=Classroom 2` to wait for the brick whose
+  Bluetooth name is exactly `Classroom 2`. Leave the field empty to use the
+  first discovered device with EV3 in its name.
+
 ## EV3 Wi-Fi Direct
 
 In the universal EV3 extension, choose **EV3 Wi-Fi Direct (TCP 5555)** and

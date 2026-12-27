@@ -488,7 +488,7 @@
   class JSONRPC {
     constructor() {
       this._requestID = 0;
-      this._openRequests = {};
+      this._openRequests = Object.create(null);
     }
     _sendRequest(method, params, id) {
       const request = { jsonrpc: "2.0", method, params };
@@ -503,6 +503,7 @@
       const { result, error, id } = json;
       const req = this._openRequests[id];
       if (req) {
+        clearTimeout(req.timer);
         delete this._openRequests[id];
         error ? req.reject(error) : req.resolve(result);
       }
@@ -513,8 +514,21 @@
     sendRemoteRequest(method, params) {
       const id = this._requestID++;
       return new Promise((resolve, reject) => {
-        this._openRequests[id] = { resolve, reject };
-        this._sendRequest(method, params, id);
+        // Discovery is bounded by the connection attempt. Once connected,
+        // an unanswered send must not retain its command indefinitely.
+        const timer =
+          method === "send"
+            ? setTimeout(() => {
+                delete this._openRequests[id];
+                reject(new Error("Scratch Link write timed out"));
+              }, 10000)
+            : null;
+        this._openRequests[id] = { resolve, reject, timer };
+        try {
+          this._sendRequest(method, params, id);
+        } catch (error) {
+          this._handleResponse({ id, error });
+        }
       });
     }
   }
@@ -544,74 +558,90 @@
       log.debug("ScratchLinkBackend: Initialized");
     }
 
-    connect() {
-      log.info("ScratchLinkBackend: Starting connection");
-      this._socket.open();
+    connect(name = "") {
+      this._targetName = name;
+      return new Promise((resolve) => {
+        this._finish = resolve;
+        this._socket.open();
+      });
     }
 
     _onOpen() {
-      log.info("ScratchLinkBackend: Socket opened, discovering devices");
+      if (this._closed) return;
       this.sendRemoteRequest("discover", {
         majorDeviceClass: 8,
         minorDeviceClass: 1,
-      });
+      }).catch((e) => this._onError(e));
     }
 
     didReceiveCall(method, params) {
-      log.debug("ScratchLinkBackend: Received call", method, params);
-      if (method === "didDiscoverPeripheral") {
-        log.info("ScratchLinkBackend: Discovered peripheral", params.name);
-        if (params.name && params.name.includes("EV3")) {
-          log.info(
-            "ScratchLinkBackend: Connecting to EV3",
-            params.peripheralId
-          );
-          this.sendRemoteRequest("connect", {
-            peripheralId: params.peripheralId,
-            pin: "1234",
+      if (this._closed || !params) return;
+      if (
+        method === "didDiscoverPeripheral" &&
+        !this._connecting &&
+        typeof params.name === "string" &&
+        (this._targetName
+          ? params.name === this._targetName
+          : /ev3/i.test(params.name))
+      ) {
+        this._connecting = true;
+        this.sendRemoteRequest("connect", {
+          peripheralId: params.peripheralId,
+          pin: "1234",
+        })
+          .then(() => {
+            if (this._closed) return;
+            this._connected = true;
+            this._onConnect();
+            this._finish(true);
           })
-            .then(() => {
-              log.info("ScratchLinkBackend: Connected successfully");
-              this._connected = true;
-              this._onConnect();
-            })
-            .catch((err) =>
-              log.error("ScratchLinkBackend: Connection failed", err)
-            );
-        }
-      } else if (method === "didReceiveMessage") {
-        const data = Base64Util.base64ToUint8Array(params.message);
-        log.debug("ScratchLinkBackend: Received message", data.length, "bytes");
-        this._onMessage(data);
+          .catch((e) => this._onError(e));
+      } else if (method === "didReceiveMessage" && this._connected) {
+        this._onMessage(Base64Util.base64ToUint8Array(params.message));
       }
     }
 
-    send(data) {
-      if (!this._connected) {
-        log.warn("ScratchLinkBackend: Not connected, cannot send");
-        return;
+    async send(data) {
+      if (!this._connected) return false;
+      try {
+        await this.sendRemoteRequest("send", {
+          message: Base64Util.uint8ArrayToBase64(data),
+          encoding: "base64",
+        });
+        return this._connected;
+      } catch (e) {
+        this._onError(e);
+        return false;
       }
-      log.debug("ScratchLinkBackend: Sending", data.length, "bytes");
-      const base64 = Base64Util.uint8ArrayToBase64(data);
-      return this.sendRemoteRequest("send", {
-        message: base64,
-        encoding: "base64",
-      });
     }
 
     _onClose() {
-      log.info("ScratchLinkBackend: Connection closed");
+      if (this._closed) return;
+      this._closed = true;
       this._connected = false;
+      this._finish?.(false);
+      for (const request of Object.values(this._openRequests)) {
+        clearTimeout(request.timer);
+        request.reject(new Error("Scratch Link closed"));
+      }
+      this._openRequests = Object.create(null);
       this._onDisconnect(this);
     }
 
     _onError(e) {
+      if (this._closed) return;
       log.error("ScratchLinkBackend: Error", e);
+      this.disconnect();
     }
 
     disconnect() {
-      log.info("ScratchLinkBackend: Disconnecting");
-      this._socket.close();
+      if (this._closed) return;
+      this._onClose();
+      try {
+        this._socket.close();
+      } catch (e) {
+        log.debug("Scratch Link already closed", e);
+      }
     }
 
     isConnected() {
@@ -621,101 +651,95 @@
 
   // SERIAL BACKEND (Web Serial API)
   class SerialBackend {
-    constructor(onConnect, onMessage) {
-      log.debug("SerialBackend: Initializing");
+    constructor(onConnect, onMessage, onDisconnect) {
       this._onConnect = onConnect;
       this._onMessage = onMessage;
-      this.port = null;
-      this.reader = null;
-      this.writer = null;
+      this._onDisconnect = onDisconnect;
       this.connected = false;
-      log.debug("SerialBackend: Initialized");
     }
 
-    async connect(opts = {}) {
-      log.info("SerialBackend: Starting connection");
-      if (!navigator.serial) {
-        log.error("SerialBackend: Web Serial API not available");
-        return false;
-      }
-
+    async connect({ noPrompt = false, choose = false, previous } = {}) {
+      if (typeof navigator === "undefined" || !navigator.serial) return false;
       try {
-        // An already-authorised port needs NO user gesture, and reusing one is
-        // what lets `auto` probe Web Serial at all: requestPort() opens a
-        // browser chooser and throws without a gesture, so a silent probe can
-        // only ever look at getPorts(). It is also the right behaviour on its
-        // own — before this, every connect re-prompted for a port the user had
-        // already granted.
-        if (!this.port && !opts.forcePrompt) {
-          const granted = await navigator.serial.getPorts();
-          if (granted && granted.length) {
-            this.port = granted[0];
-            log.info("SerialBackend: Reusing an already-authorised port");
-          }
+        if (previous) await previous;
+        if (this.closed) return false;
+        // Only a manual connection may open the chooser. A timed-out
+        // getPorts() must never open the port after another route won.
+        const granted = choose ? [] : await navigator.serial.getPorts();
+        if (this.closed || (!granted?.length && noPrompt)) return false;
+        const port = granted?.[0] || (await navigator.serial.requestPort());
+        if (this.closed) return false;
+        await port.open({ baudRate: 115200, flowControl: "none" });
+        if (this.closed) {
+          await port.close();
+          return false;
         }
-        if (!this.port) {
-          if (opts.noPrompt) {
-            log.debug(
-              "SerialBackend: No authorised port and prompting is not allowed"
-            );
-            return false;
-          }
-          log.debug("SerialBackend: Requesting port");
-          this.port = await navigator.serial.requestPort();
-        }
-        log.debug("SerialBackend: Port selected, opening at 115200 baud");
-        await this.port.open({ baudRate: 115200, flowControl: "none" });
-
-        this.writer = this.port.writable.getWriter();
-        this.reader = this.port.readable.getReader();
+        // Only release resources we acquired. An open() error may mean
+        // another user of Web Serial owns this port.
+        this.port = port;
+        this.writer = port.writable.getWriter();
+        this.reader = port.readable.getReader();
         this.connected = true;
-
-        log.info("SerialBackend: Connected successfully");
         this._onConnect();
         this._readLoop();
         return true;
       } catch (e) {
         log.error("SerialBackend: Connection failed", e);
+        await this.disconnect();
         return false;
       }
     }
 
     async _readLoop() {
-      log.debug("SerialBackend: Starting read loop");
-      while (this.connected && this.reader) {
-        try {
+      try {
+        while (this.connected) {
           const { value, done } = await this.reader.read();
-          if (done) {
-            log.debug("SerialBackend: Read stream done");
-            break;
-          }
-          if (value) {
-            log.debug("SerialBackend: Received", value.length, "bytes");
-            this._onMessage(value);
-          }
-        } catch (e) {
-          log.error("SerialBackend: Read error", e);
-          break;
+          if (done || this.closed) break;
+          if (value) this._onMessage(value);
         }
+      } catch (e) {
+        if (!this.closed) log.error("SerialBackend: Read error", e);
+      } finally {
+        await this.disconnect();
       }
-      log.debug("SerialBackend: Read loop ended");
     }
 
     async send(data) {
-      if (this.writer) {
-        log.debug("SerialBackend: Sending", data.length, "bytes");
+      if (!this.connected) return false;
+      try {
         await this.writer.write(data);
-      } else {
-        log.warn("SerialBackend: No writer available");
+        return this.connected;
+      } catch (e) {
+        await this.disconnect();
+        return false;
       }
     }
 
     disconnect() {
-      log.info("SerialBackend: Disconnecting");
+      if (this.closed) return this.closing;
+      this.closed = true;
       this.connected = false;
-      if (this.reader) this.reader.cancel();
-      if (this.writer) this.writer.releaseLock();
-      if (this.port) this.port.close();
+      this.closing = this._release();
+      this._onDisconnect(this);
+      return this.closing;
+    }
+
+    async _release() {
+      // A stream error can reject cancel(). The writer lock and the port
+      // still need releasing, in that order, before another connect.
+      const { reader, writer, port } = this;
+      for (const release of [
+        () => reader?.cancel(),
+        () => reader?.releaseLock(),
+        () => writer?.releaseLock(),
+        () => port?.close(),
+      ]) {
+        try {
+          await release();
+        } catch (e) {
+          log.debug("SerialBackend: cleanup", e);
+        }
+      }
     }
 
     isConnected() {
@@ -725,13 +749,11 @@
 
   // BRIDGE BACKEND (WebSocket)
   class BridgeBackend {
-    constructor(onConnect, onMessage) {
-      log.debug("BridgeBackend: Initializing");
+    constructor(onConnect, onMessage, onDisconnect = () => {}) {
       this._onConnect = onConnect;
       this._onMessage = onMessage;
-      this.ws = null;
+      this._onDisconnect = onDisconnect;
       this.connected = false;
-      log.debug("BridgeBackend: Initialized");
     }
 
     /**
@@ -759,204 +781,139 @@
         log.debug("BridgeBackend: Using authentication");
       }
 
-      log.info("BridgeBackend: Connecting to", url);
+      return this.openRelay(url, 10000);
+    }
 
+    openRelay(url, timeoutMs) {
       return new Promise((resolve) => {
-        try {
-          // eslint-disable-next-line extension/check-can-fetch -- talks to user-configured local bridge/brick endpoint set explicitly via a block; canFetch's prompt is UX-degrading and redundant here
-          this.ws = new WebSocket(url);
-          this.ws.binaryType = "arraybuffer";
-
-          this.ws.onopen = () => {
-            log.info("BridgeBackend: Connected successfully");
-            this.connected = true;
-            this._onConnect();
-            resolve(true);
-          };
-
-          this.ws.onmessage = (e) => {
-            if (e.data instanceof ArrayBuffer) {
-              const data = new Uint8Array(e.data);
-              log.debug("BridgeBackend: Received", data.length, "bytes");
-              this._onMessage(data);
-            } else {
-              // Handle text/JSON messages
-              log.debug("BridgeBackend: Received text message", e.data);
-              try {
-                const json = JSON.parse(e.data);
-                if (json.error) {
-                  log.error("BridgeBackend: Server error:", json.error);
-                }
-              } catch (err) {
-                log.warn("BridgeBackend: Non-JSON text message");
-              }
+        // eslint-disable-next-line extension/check-can-fetch -- explicitly configured EV3 bridge
+        const ws = new WebSocket(url);
+        this.ws = ws;
+        ws.binaryType = "arraybuffer";
+        const timer = setTimeout(() => this.disconnect(), timeoutMs);
+        this.finishOpening = (ok) => {
+          clearTimeout(timer);
+          this.finishOpening = null;
+          resolve(ok);
+        };
+        ws.onopen = () => {
+          if (this.closed || this.connected) return;
+          this.connected = true;
+          this._onConnect();
+          this.finishOpening(true);
+        };
+        ws.onmessage = (e) => {
+          if (!this.connected) return;
+          if (e.data instanceof ArrayBuffer) {
+            this._onMessage(new Uint8Array(e.data));
+          } else {
+            try {
+              const message = JSON.parse(e.data);
+              if (message?.error) this.disconnect();
+              else if (message) this.finishStatus?.(message);
+            } catch (e) {
+              log.debug("BridgeBackend: Non-JSON message");
             }
-          };
-
-          this.ws.onerror = (e) => {
-            log.error("BridgeBackend: WebSocket error", e);
-            this.connected = false;
-            resolve(false);
-          };
-
-          this.ws.onclose = (e) => {
-            log.info("BridgeBackend: Connection closed", e.code, e.reason);
-            this.connected = false;
-          };
-
-          // Timeout after 10 seconds
-          setTimeout(() => {
-            if (!this.connected) {
-              log.error("BridgeBackend: Connection timeout");
-              if (this.ws) {
-                this.ws.close();
-              }
-              resolve(false);
-            }
-          }, 10000);
-        } catch (e) {
-          log.error("BridgeBackend: Connection failed", e);
-          resolve(false);
-        }
+          }
+        };
+        ws.onerror = ws.onclose = () => this.disconnect();
       });
     }
 
     disconnect() {
-      log.info("BridgeBackend: Disconnecting");
-      if (this.ws) {
-        this.ws.close();
-        this.ws = null;
-      }
+      if (this.closed) return;
+      this.closed = true;
       this.connected = false;
+      this.finishOpening?.(false);
+      this.finishStatus?.(null);
+      this._onDisconnect(this);
+      try {
+        this.ws?.close();
+      } catch (e) {
+        log.debug("BridgeBackend: already closed", e);
+      }
     }
 
     send(data) {
-      if (
-        !this.connected ||
-        !this.ws ||
-        this.ws.readyState !== WebSocket.OPEN
-      ) {
-        log.warn("BridgeBackend: Cannot send, not connected");
-        return false;
-      }
-
+      if (!this.connected) return false;
       try {
-        log.debug("BridgeBackend: Sending", data.length, "bytes");
+        if (this.ws.readyState !== WebSocket.OPEN)
+          throw new Error("EV3 bridge closed");
         this.ws.send(data);
         return true;
       } catch (e) {
-        log.error("BridgeBackend: Send failed", e);
+        this.disconnect();
         return false;
       }
     }
 
-    /**
-     * Send a status request to the bridge
-     */
     requestStatus() {
-      if (!this.connected || !this.ws) {
-        return null;
-      }
-
+      if (!this.connected || this.finishStatus) return null;
       return new Promise((resolve) => {
-        const handler = (e) => {
-          try {
-            const json = JSON.parse(e.data);
-            this.ws.removeEventListener("message", handler);
-            resolve(json);
-          } catch (err) {
-            // Not the status response
-          }
+        const timer = setTimeout(() => this.finishStatus(null), 2000);
+        this.finishStatus = (status) => {
+          clearTimeout(timer);
+          this.finishStatus = null;
+          resolve(status);
         };
-
-        this.ws.addEventListener("message", handler);
-        this.ws.send(JSON.stringify({ command: "status" }));
-
-        setTimeout(() => {
-          this.ws.removeEventListener("message", handler);
-          resolve(null);
-        }, 2000);
+        this.send(JSON.stringify({ command: "status" }));
       });
     }
   }
 
   // HTTP BACKEND (Direct EV3 HTTP)
   class HTTPBackend {
-    constructor(onConnect, onMessage) {
-      log.debug("HTTPBackend: Initializing");
+    constructor(onConnect, onMessage, onDisconnect) {
       this._onConnect = onConnect;
       this._onMessage = onMessage;
+      this._onDisconnect = onDisconnect;
       this.connected = false;
-      this.ev3IP = "192.168.178.50";
-      this.ev3Port = 8080;
-      log.debug("HTTPBackend: Initialized");
+      this.controller =
+        typeof AbortController === "function" ? new AbortController() : null;
     }
 
     async connect(ip, port) {
-      log.info("HTTPBackend: Testing connection to", ip, "port", port);
-      this.ev3IP = ip || this.ev3IP;
-      this.ev3Port = port || this.ev3Port;
-
+      this.url = "http://" + ip + ":" + port;
       try {
-        const url = `http://${this.ev3IP}:${this.ev3Port}/`;
-        log.debug("HTTPBackend: Testing URL", url);
-        const response = await Scratch.fetch(url, { method: "GET" });
-
-        if (response.ok) {
-          log.info("HTTPBackend: Connected successfully");
-          this.connected = true;
-          this._onConnect();
-          return true;
-        } else {
-          log.warn(
-            "HTTPBackend: Connection test failed, status",
-            response.status
-          );
-          return false;
-        }
+        const response = await Scratch.fetch(this.url + "/", {
+          method: "GET",
+          signal: this.controller?.signal,
+        });
+        if (this.closed || !response.ok) return false;
+        this.connected = true;
+        this._onConnect();
+        return true;
       } catch (e) {
-        log.error("HTTPBackend: Connection failed", e);
         return false;
       }
     }
 
     async send(data) {
-      if (!this.connected) {
-        log.warn("HTTPBackend: Not connected, cannot send");
-        return;
-      }
-
+      if (!this.connected) return false;
       try {
-        const url = `http://${this.ev3IP}:${this.ev3Port}/ev3`;
-        log.debug("HTTPBackend: Sending to", url, data.length, "bytes");
-        const response = await Scratch.fetch(url, {
+        const response = await Scratch.fetch(this.url + "/ev3", {
           method: "POST",
           headers: { "Content-Type": "application/octet-stream" },
           body: data,
+          signal: this.controller?.signal,
         });
-
-        if (response.ok) {
-          const responseData = await response.arrayBuffer();
-          const uint8Data = new Uint8Array(responseData);
-          log.debug(
-            "HTTPBackend: Received response",
-            uint8Data.length,
-            "bytes"
-          );
-          if (uint8Data.length > 0) {
-            this._onMessage(uint8Data);
-          }
-        } else {
-          log.warn("HTTPBackend: Send failed, status", response.status);
-        }
+        if (this.closed) return false;
+        if (!response.ok) throw new Error("EV3 HTTP request failed");
+        const reply = new Uint8Array(await response.arrayBuffer());
+        if (this.connected && reply.length) this._onMessage(reply);
+        return this.connected;
       } catch (e) {
-        log.error("HTTPBackend: Send error", e);
+        this.disconnect();
+        return false;
       }
     }
 
     disconnect() {
-      log.info("HTTPBackend: Disconnecting");
+      if (this.closed) return;
+      this.closed = true;
       this.connected = false;
+      this.controller?.abort();
+      this._onDisconnect(this);
     }
 
     isConnected() {
@@ -1404,48 +1361,27 @@
     }
 
     _relay(url) {
-      return new Promise((resolve) => {
-        // eslint-disable-next-line extension/check-can-fetch -- explicitly configured EV3 WebSocket bridge
-        const ws = new WebSocket(url);
-        this.socket = ws;
-        ws.binaryType = "arraybuffer";
-        const timer = setTimeout(() => this.disconnect(), 5000);
-        this.finishOpening = (ok) => {
-          clearTimeout(timer);
-          this.finishOpening = null;
-          resolve(ok);
-        };
-        ws.onopen = () => {
-          if (this.closed || this.connected) return;
+      this.relay = new BridgeBackend(
+        () => {
           this.connected = true;
           this._onConnect();
-          this.finishOpening(true);
-        };
-        ws.onmessage = (e) => {
-          if (
-            this.connected &&
-            e.data instanceof ArrayBuffer &&
-            e.data.byteLength
-          )
-            this._onMessage(new Uint8Array(e.data));
-        };
-        ws.onerror = ws.onclose = () => this.disconnect();
-      });
+        },
+        this._onMessage,
+        () => this.disconnect()
+      );
+      return this.relay.openRelay(url, 5000);
     }
 
     async send(data) {
       if (!this.connected) return false;
       try {
+        if (this.relay) return this.relay.send(data);
         const sock = this.socket;
         if (sock.exchange) {
           const reply = await sock.exchange(data);
           if (this.connected && reply?.length) this._onMessage(reply);
-        } else if (sock.write) {
-          await sock.write(data);
         } else {
-          if (sock.readyState !== WebSocket.OPEN)
-            throw new Error("EV3 relay is closed");
-          sock.send(data);
+          await sock.write(data);
         }
         return this.connected;
       } catch (e) {
@@ -1458,7 +1394,7 @@
       if (this.closed) return;
       this.closed = true;
       this.connected = false;
-      this.finishOpening?.(false);
+      this.relay?.disconnect();
       this._onDisconnect(this);
       const sock = this.socket;
       this.socket = null;
@@ -3607,6 +3543,7 @@
     constructor(runtime) {
       this.runtime = runtime;
       this.mode = "auto";
+      this._generation = 0;
       this.detectedMode = null;
       this.backend = null;
       // Direct-command message counter (EV3 Communication Developer Kit §4:
@@ -3627,15 +3564,14 @@
       this.ev3IP = "192.168.178.50";
       this.ev3Port = 8080;
 
+      runtime?.on?.("RUNTIME_DISPOSED", () => this.disconnect());
       log.info("EV3Peripheral: Initialized");
     }
 
     async setMode(mode) {
-      log.info(`EV3Peripheral: Setting mode to ${mode}`);
-      if (this.backend) {
-        await this.disconnect();
-      }
       this.mode = mode;
+      this.detectedMode = null;
+      await this.disconnect();
     }
 
     /**
@@ -3651,104 +3587,122 @@
      * @param {string} param - Connection parameter (optional, mode-specific)
      */
     async connect(param) {
-      log.info(`EV3Peripheral: Connecting via ${this.mode}...`);
+      if (this.mode === "auto") return (await this.detect()) !== null;
+      const mode = this.mode;
+      const generation = this._begin();
+      return await this._attempt(mode, param, generation);
+    }
 
-      // `auto` is the default. It probes and, on success, leaves this.mode set
-      // to whatever answered, so every later block behaves exactly as if the
-      // user had chosen that mode by hand.
-      if (this.mode === "auto") {
-        const found = await this.detect();
-        return found !== null;
-      }
+    // Only the most recent Connect, Disconnect or mode change owns discovery.
+    // In particular a timeout belongs to one backend, not the next probe.
+    _begin() {
+      this._generation++;
+      this.detectedMode = null;
+      this._drop(this.backend);
+      return this._generation;
+    }
 
-      if (this.mode === "serial") {
-        this.backend = new SerialBackend(
-          () => this._onConnect(),
-          (data) => this._onMessage(data)
-        );
-        return await this.backend.connect();
-      } else if (this.mode === "scratchlink") {
-        this.backend = new ScratchLinkBackend(
-          this.runtime,
-          "legoev3",
-          () => this._onConnect(),
-          (data) => this._onMessage(data),
-          (backend) => this._retireBackend(backend)
-        );
-        this.backend.connect();
-        return true;
-      } else if (this.mode === "bridge") {
-        this.backend = new BridgeBackend(
-          () => this._onConnect(),
-          (data) => this._onMessage(data)
-        );
+    _drop(backend) {
+      if (!backend || this.backend !== backend) return;
+      if (backend instanceof SerialBackend) return backend.disconnect();
+      this._retireBackend(backend);
+      return backend.disconnect();
+    }
 
-        // Use stored bridge config
-        const config = { ...this.bridgeConfig };
-
-        // Allow param to override (for backward compatibility)
-        if (param) {
-          // Parse param as URL: ws://host:port or host:port
-          // Anchored, bounded, no nested quantifiers — not vulnerable to
-          // catastrophic backtracking, whatever a scanner's heuristic says.
-          const match = param.match(/^(?:(wss?):\/\/)?([^:]+)(?::(\d+))?$/);
-          if (match) {
-            config.ssl = match[1] === "wss";
-            config.host = match[2];
-            if (match[3]) config.port = parseInt(match[3]);
+    async _attempt(mode, param, generation, timeoutMs) {
+      let backend, timer;
+      const hooks = [
+        () => {
+          if (this.backend === backend) this._onConnect();
+        },
+        (data) => {
+          if (this.backend === backend) this._onMessage(data);
+        },
+        (link) => this._retireBackend(link),
+      ];
+      try {
+        let options = [];
+        if (mode === "serial") {
+          backend = new SerialBackend(...hooks);
+          options = [
+            {
+              noPrompt: timeoutMs !== undefined,
+              choose:
+                timeoutMs === undefined &&
+                String(param).trim().toLowerCase() === "choose",
+              previous: this._serialClosing,
+            },
+          ];
+        } else if (mode === "scratchlink") {
+          const target = /^name=(.*)$/i.exec(String(param).trim());
+          if (target && !target[1].trim()) return false;
+          backend = new ScratchLinkBackend(this.runtime, "legoev3", ...hooks);
+          options = [target ? target[1].trim() : ""];
+        } else if (mode === "bridge" || mode === "http") {
+          const config = { ...this.bridgeConfig };
+          let ip = this.ev3IP,
+            port = this.ev3Port;
+          if (param) {
+            const match =
+              /^(?:(wss?|http):\/\/)?(\[[a-f0-9:.]+\]|[\w.-]+)(?::(\d{1,5}))?\/?$/i.exec(
+                String(param).trim()
+              );
+            if (!match) return false;
+            const [, scheme, host, number] = match;
+            if (number && (Number(number) < 1 || Number(number) > 65535))
+              return false;
+            if (mode === "bridge") {
+              if (scheme && !/^wss?$/i.test(scheme)) return false;
+              if (scheme) config.ssl = scheme.toLowerCase() === "wss";
+              config.host = host;
+              if (number) config.port = Number(number);
+            } else {
+              if (scheme && scheme.toLowerCase() !== "http") return false;
+              ip = host;
+              if (number) port = Number(number);
+            }
           }
-        }
+          if (mode === "bridge") {
+            backend = new BridgeBackend(...hooks);
+            options = [config];
+          } else {
+            backend = new HTTPBackend(...hooks);
+            options = [ip, port];
+          }
+        } else if (mode === "esp32ble") {
+          backend = new ESP32BLEBridgeBackend(...hooks);
+          backend._reusedDevice = (device) => this.backend?.device === device;
+          options = [param || null];
+        } else if (mode === "wifi5555") {
+          const target = wifiTarget(param, this.ev3IP);
+          if (!target) return false;
+          backend = new EV3WiFi5555Backend(this.runtime, ...hooks);
+          options = [{ ...target, bridge: this.bridgeConfig }];
+        } else return false;
 
-        return await this.backend.connect(config);
-      } else if (this.mode === "http") {
-        this.backend = new HTTPBackend(
-          () => this._onConnect(),
-          (data) => this._onMessage(data)
-        );
-
-        // Use stored EV3 IP or parse param
-        let ip = this.ev3IP;
-        let port = this.ev3Port;
-
-        if (param) {
-          const [paramIP, paramPort] = param.split(":");
-          ip = paramIP;
-          if (paramPort) port = parseInt(paramPort);
-        }
-
-        return await this.backend.connect(ip, port);
-      } else if (this.mode === "esp32ble") {
-        if (this.backend) {
-          const previous = this.backend;
-          this._retireBackend(previous);
-          previous.disconnect();
-        }
-        this.backend = new ESP32BLEBridgeBackend(
-          () => this._onConnect(),
-          (data) => this._onMessage(data),
-          (backend) => this._retireBackend(backend)
-        );
-        this.backend._reusedDevice = (device) =>
-          this.backend?.device === device;
-        return await this.backend.connect(param || null);
-      } else if (this.mode === "wifi5555") {
-        const target = wifiTarget(param, this.ev3IP);
-        if (!target) return false;
-        const previous = this.backend;
-        if (previous) {
-          this._retireBackend(previous);
-          previous.disconnect();
-        }
-        const backend = new EV3WiFi5555Backend(
-          this.runtime,
-          () => this._onConnect(),
-          (data) => this._onMessage(data),
-          (socket) => this._retireBackend(socket)
-        );
         this.backend = backend;
-        return await backend.connect({ ...target, bridge: this.bridgeConfig });
+        const cancelled = new Promise((resolve) => {
+          this._cancelOpening = () => resolve(false);
+          const limit =
+            timeoutMs ??
+            (mode === "scratchlink" || mode === "http" ? 10000 : null);
+          if (limit !== null) timer = setTimeout(this._cancelOpening, limit);
+        });
+        const ok = await Promise.race([backend.connect(...options), cancelled]);
+        if (
+          ok &&
+          this.backend === backend &&
+          generation === this._generation &&
+          this.isConnected()
+        )
+          return true;
+      } catch (e) {
+        log.debug("EV3Peripheral: connection failed", mode, e);
+      } finally {
+        clearTimeout(timer);
+        if (this.backend === backend) this._cancelOpening = null;
       }
-
+      this._drop(backend);
       return false;
     }
 
@@ -3770,107 +3724,46 @@
      *   3. The WebSocket bridge, at whatever host/port has been configured.
      *   4. HTTP to the brick's IP.
      *
-     * Web Serial's requestPort() is LAST and is never reached by probing: it
-     * opens a browser chooser and throws outright without a user gesture, so
-     * a speculative probe cannot use it. If nothing answers, the caller is
-     * told to pick a mode rather than being handed a dialog it cannot open.
+     * Only explicit Web Serial can open a chooser. Passing "choose"
+     * requests a new selection even if a port is already authorised.
      *
      * Every probe is bounded. A bridge or brick IP that simply does not answer
      * would otherwise hang the whole chain on its own TCP timeout, and "auto
      * detection hangs" is a worse failure than "auto detection found nothing".
      */
     async detect({ timeoutMs = 1500 } = {}) {
-      const tried = [];
+      const generation = this._begin();
       for (const mode of ["serial", "scratchlink", "bridge", "http"]) {
-        tried.push(mode);
-        log.info(`EV3Peripheral: auto — probing ${mode}`);
-        let ok = false;
-        try {
-          ok = await this._probe(mode, timeoutMs);
-        } catch (error) {
-          log.debug(
-            `EV3Peripheral: auto — ${mode} threw`,
-            error && error.message
-          );
-          ok = false;
-        }
-        if (ok) {
+        log.info("EV3Peripheral: auto — probing " + mode);
+        const ok = await this._attempt(mode, null, generation, timeoutMs);
+        if (generation !== this._generation) return null;
+        if (ok && this.isConnected()) {
           this.mode = mode;
           this.detectedMode = mode;
-          log.info(`EV3Peripheral: auto — connected via ${mode}`);
           return mode;
         }
-        await this.disconnect();
       }
-      this.detectedMode = null;
-      log.warn(
-        `EV3Peripheral: auto — nothing answered (tried ${tried.join(", ")})`
-      );
       return null;
     }
 
-    /** One bounded connection attempt. Resolves false rather than throwing. */
-    async _probe(mode, timeoutMs) {
-      const deadline = new Promise((resolve) =>
-        setTimeout(() => resolve("timeout"), timeoutMs)
-      );
-      const attempt = (async () => {
-        if (mode === "serial") {
-          if (!navigator.serial) return false;
-          // Silent probe only: an authorised port, or nothing.
-          const granted = await navigator.serial.getPorts();
-          if (!granted || !granted.length) return false;
-          this.backend = new SerialBackend(
-            () => this._onConnect(),
-            (data) => this._onMessage(data)
-          );
-          return await this.backend.connect({ noPrompt: true });
-        }
-        if (mode === "scratchlink") {
-          this.backend = new ScratchLinkBackend(
-            this.runtime,
-            "legoev3",
-            () => this._onConnect(),
-            (data) => this._onMessage(data),
-            (backend) => this._retireBackend(backend)
-          );
-          this.backend.connect();
-          // ScratchLinkBackend.connect() is fire-and-forget, so the only
-          // honest signal is whether it reports itself connected in time.
-          for (let i = 0; i < 10 && !this.isConnected(); i++) {
-            await new Promise((r) => setTimeout(r, timeoutMs / 10));
-          }
-          return this.isConnected();
-        }
-        if (mode === "bridge") {
-          this.backend = new BridgeBackend(
-            () => this._onConnect(),
-            (data) => this._onMessage(data)
-          );
-          return await this.backend.connect({ ...this.bridgeConfig });
-        }
-        if (mode === "http") {
-          this.backend = new HTTPBackend(
-            () => this._onConnect(),
-            (data) => this._onMessage(data)
-          );
-          return await this.backend.connect(this.ev3IP, this.ev3Port);
-        }
-        return false;
-      })();
-      const result = await Promise.race([attempt, deadline]);
-      return result === "timeout" ? false : Boolean(result);
-    }
-
     async disconnect() {
-      log.info("EV3Peripheral: Disconnecting");
-      const backend = this.backend;
-      this._retireBackend(backend);
-      await backend?.disconnect();
+      this._generation++;
+      await this._drop(this.backend);
     }
 
     _retireBackend(backend) {
       if (this.backend !== backend) return;
+      this._cancelOpening?.();
+      this._cancelOpening = null;
+      // Preserve the last auto selection for diagnostics. getConnectionMode()
+      // reports an empty string until a new connection is actually ready.
+      if (backend instanceof SerialBackend && backend.port) {
+        const closing = backend.closing;
+        this._serialClosing = closing;
+        closing.finally(() => {
+          if (this._serialClosing === closing) this._serialClosing = null;
+        });
+      }
       this.backend = null;
       this.readBuffer = new Uint8Array(0);
       for (const count of this.pendingRequests.keys()) {
@@ -5729,6 +5622,7 @@
         if (success) {
           // Request status
           const status = await testBackend.requestStatus();
+          if (!testBackend.connected) return "❌ Connection failed";
           testBackend.disconnect();
 
           if (status) {
