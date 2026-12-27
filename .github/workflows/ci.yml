@@ -66,6 +66,8 @@ jobs:
         run: node --test development/test-esp32-ble-bridges.js
       # stc12 `show number` on the Prechin A2 7-segment: right-aligned, the
       # minus directly before the most significant digit.
+      - name: stc12 pin polarity and print modes
+        run: node --test development/test-stc12-io.js
       - name: stc12 7-segment show number
         run: node development/test-stc12-sevenseg.js
       # The five MakeCode ports against a mocked Scratch runtime.

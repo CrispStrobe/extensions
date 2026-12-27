@@ -15,17 +15,8 @@
 // A2 wiring (segments P0, 74HC138 select P2.2-P2.4): a digit takes the segment
 // byte present when a NEW select address is seen on two consecutive updates.
 
-import fs from "node:fs";
-import path from "node:path";
-import vm from "node:vm";
 import assert from "node:assert/strict";
-import { fileURLToPath } from "node:url";
-
-const here = path.dirname(fileURLToPath(import.meta.url));
-const source = fs.readFileSync(
-  path.join(here, "../extensions/CrispStrobe/stc12.js"),
-  "utf8"
-);
+import { loadStc12 } from "./load-stc12.js";
 
 /** sevenseg8's latch rule (bw-board src/devices/a2-displays.js), per setPin. */
 function a2Board() {
@@ -54,37 +45,6 @@ function a2Board() {
 const FONT = [0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f];
 const glyph = (b) =>
   b === 0 ? " " : b === 0x40 ? "-" : String(FONT.indexOf(b)).replace("-1", "?");
-
-function loadStc12(runtime) {
-  let ext = null;
-  const Scratch = {
-    BlockType: {
-      COMMAND: "command",
-      REPORTER: "reporter",
-      BOOLEAN: "Boolean",
-      HAT: "hat",
-      EVENT: "event",
-      LABEL: "label",
-    },
-    ArgumentType: { NUMBER: "number", STRING: "string", BOOLEAN: "Boolean" },
-    Cast: {
-      toNumber: (v) => (Number.isFinite(Number(v)) ? Number(v) : 0),
-      toString: String,
-      toBoolean: Boolean,
-    },
-    translate: Object.assign((m) => m, { setup() {} }),
-    extensions: {
-      unsandboxed: true,
-      register: (instance) => {
-        ext = instance;
-      },
-    },
-    vm: { runtime },
-  };
-  vm.runInNewContext(source, { Scratch, console });
-  if (!ext) throw new Error("stc12 did not register");
-  return ext;
-}
 
 const pin = (port, bit) => ({ port, bit });
 function show(n) {

@@ -518,7 +518,10 @@
           },
           ports: { acceptReporters: false, items: "portNames" },
           parts: { acceptReporters: false, items: "partNames" },
-          printModes: { acceptReporters: false, items: ["text", "number"] },
+          printModes: {
+            acceptReporters: false,
+            items: ["text", "number", "auto"],
+          },
           edges: { acceptReporters: false, items: ["pressed", "released"] },
           tables: { acceptReporters: false, items: "tableNames" },
           pixelStyles: {
@@ -629,7 +632,10 @@
           ? Math.max(0, Math.min(1023, Math.round((v / 5.0) * 1023)))
           : 0;
       }
-      return this._level(args.PIN);
+      // A wired declaration reads its logical state, like the C and simulator
+      // drivers. _level remains physical for toggle and edge detection.
+      const level = this._level(args.PIN);
+      return p && p.activeLow && p.direction !== "analog" ? 1 - level : level;
     }
 
     chiptemp() {
@@ -831,11 +837,11 @@
 
     print(args) {
       // In the editor, print goes to the console. On hardware, it is the UART.
-      const val =
-        String(args.MODE) === "number"
-          ? Number(args.VALUE)
-          : String(args.VALUE);
-      if (typeof console !== "undefined") console.log(val);
+      const mode = String(args.MODE);
+      let value = args.VALUE;
+      if (mode === "number") value = Number(value);
+      else if (mode !== "auto") value = String(value);
+      if (typeof console !== "undefined") console.log(value);
     }
 
     whenpin(args) {
