@@ -745,3 +745,84 @@ test("powerfunctions: simulated ESP32 BLE bridge roundtrip drives PF IR, Mould K
   assert.equal(extension.isConnected(), false);
   assert.equal(extension.bridgeStatus(), "disconnected");
 });
+
+test("powerfunctions: replacement links start with all motor channels neutral", async () => {
+  const { extension } = loadExtensionFile("powerfunctions.js");
+  const a = createMockBleBridgeDevice();
+  const b = createMockBleBridgeDevice();
+  await extension.connect(a);
+  await extension.mk4SetChannel({ CHANNEL: "A", SPEED: 100 });
+  await extension.mk6SetChannel({ MODULE: 1, CHANNEL: "F", SPEED: -100 });
+  await extension.connect(b);
+  assert.equal(a.device.gatt.connected, false);
+  await extension.mk4SetChannel({ CHANNEL: "B", SPEED: 100 });
+  await extension.mk6SetChannel({ MODULE: 1, CHANNEL: "A", SPEED: 100 });
+  assert.deepEqual(Array.from(b.rxWrites[0]), [0xb5, 2, 4, 0, 7, 0, 0]);
+  assert.deepEqual(
+    Array.from(b.rxWrites[1]),
+    [0xb5, 4, 7, 0, 7, 0, 0, 0, 0, 0]
+  );
+  extension.disconnect();
+});
+
+test("powerfunctions: a stalled write and queued commands stay on the original link", async () => {
+  const { extension } = loadExtensionFile("powerfunctions.js");
+  const a = createMockBleBridgeDevice();
+  const b = createMockBleBridgeDevice();
+  await extension.connect(a);
+  let release;
+  extension.rxChar.writeValueWithoutResponse = () =>
+    new Promise((resolve) => {
+      release = resolve;
+    });
+  const first = extension.pfStopAll();
+  await Promise.resolve();
+  const queued = extension.mk4Connect();
+  extension.disconnect();
+  await extension.connect(b);
+  const fresh = extension.mk6Connect();
+  await Promise.resolve();
+  const beforeRelease = b.rxWrites.length;
+  release();
+  await Promise.all([first, queued, fresh]);
+  assert.equal(beforeRelease, 1);
+  assert.equal(b.rxWrites.length, 1);
+  extension.disconnect();
+});
+
+test("powerfunctions: closing the picker session cancels a late device selection", async () => {
+  let choose;
+  const navigator = {
+    bluetooth: {
+      requestDevice: () =>
+        new Promise((resolve) => {
+          choose = resolve;
+        }),
+    },
+  };
+  const { extension } = loadExtensionFile("powerfunctions.js", { navigator });
+  const late = createMockBleBridgeDevice();
+  const pending = extension.connect();
+  extension.disconnect();
+  choose(late.device);
+  assert.equal(await pending, false);
+  assert.equal(late.device.gatt.connected, false);
+  assert.equal(extension.isConnected(), false);
+});
+
+test("powerfunctions: failed discovery releases the connection", async () => {
+  const { extension } = loadExtensionFile("powerfunctions.js");
+  const a = createMockBleBridgeDevice();
+  const connect = a.device.gatt.connect.bind(a.device.gatt);
+  a.device.gatt.connect = async () => {
+    await connect();
+    return {
+      getPrimaryService: async () => {
+        throw new Error("no bridge");
+      },
+    };
+  };
+  await assert.rejects(extension.connect(a), /no bridge/);
+  assert.equal(a.device.gatt.connected, false);
+  assert.equal(extension.device, null);
+});

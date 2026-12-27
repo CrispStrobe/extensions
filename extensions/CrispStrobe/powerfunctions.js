@@ -555,6 +555,13 @@
   class PowerFunctionsBridgeExtension {
     constructor() {
       this._protocol = PROTOCOL;
+      this._reset();
+    }
+
+    _reset() {
+      // Invalidate queued writes and pending setup even if the same GATT
+      // objects are reused. A new receiver starts with neutral motor state.
+      this._link = {};
       this.device = null;
       this.server = null;
       this.rxChar = null;
@@ -574,24 +581,6 @@
         [0, 0, 0, 0, 0, 0],
         [0, 0, 0, 0, 0, 0],
       ];
-      this._boundCtrlHandler = (e) => {
-        const val = e && e.target && e.target.value;
-        if (val) this._ingestStatus(val);
-      };
-      this._boundDisconnectHandler = () => {
-        this._reset();
-      };
-    }
-
-    _reset() {
-      this.connected = false;
-      this.rxChar = null;
-      this.txChar = null;
-      this.ctrlChar = null;
-      this.server = null;
-      this.device = null;
-      this.lastStatus = null;
-      this.attMtu = DEFAULT_ATT_MTU;
     }
 
     _ingestStatus(value) {
@@ -614,11 +603,12 @@
 
     _enqueueFrame(frame) {
       if (!this.connected || !this.rxChar) return Promise.resolve();
+      const link = this._link;
       const chunks = chunkBytes(frame, this.attMtu);
       this._writeQueue = this._writeQueue
         .then(async () => {
           for (const chunk of chunks) {
-            if (!this.connected || !this.rxChar) break;
+            if (link !== this._link || !this.isConnected()) break;
             await this._writeChar(this.rxChar, chunk);
           }
         })
@@ -627,62 +617,86 @@
     }
 
     async connect(options) {
-      if (options && options.device) {
-        this.device = options.device;
-      } else {
-        if (typeof navigator === "undefined" || !navigator.bluetooth) {
-          throw new Error("Web Bluetooth is not available in this browser");
+      this.disconnect();
+      const link = this._link;
+      try {
+        let device;
+        if (options && options.device) {
+          device = options.device;
+        } else {
+          if (typeof navigator === "undefined" || !navigator.bluetooth) {
+            throw new Error("Web Bluetooth is not available in this browser");
+          }
+          device = await navigator.bluetooth.requestDevice({
+            filters: [
+              { services: [SERVICE_UUID] },
+              { namePrefix: "BW-RCX-" },
+              { namePrefix: "BW-PF-" },
+              { namePrefix: "BW-MK-" },
+              { namePrefix: "BW-RF24-" },
+            ],
+            optionalServices: [SERVICE_UUID],
+          });
         }
-        this.device = await navigator.bluetooth.requestDevice({
-          filters: [
-            { services: [SERVICE_UUID] },
-            { namePrefix: "BW-RCX-" },
-            { namePrefix: "BW-PF-" },
-            { namePrefix: "BW-MK-" },
-            { namePrefix: "BW-RF24-" },
-          ],
-          optionalServices: [SERVICE_UUID],
-        });
-      }
 
-      if (this.device.addEventListener) {
-        this.device.addEventListener(
-          "gattserverdisconnected",
-          this._boundDisconnectHandler
-        );
-      }
-      this.server = await this.device.gatt.connect();
-      const service = await this.server.getPrimaryService(SERVICE_UUID);
-      this.rxChar = await service.getCharacteristic(RX_UUID);
-      try {
-        this.txChar = await service.getCharacteristic(TX_UUID);
-      } catch (e) {
-        this.txChar = null;
-      }
-      try {
-        this.ctrlChar = await service.getCharacteristic(CTRL_UUID);
-      } catch (e) {
-        this.ctrlChar = null;
-      }
-
-      if (this.ctrlChar) {
-        if (this.ctrlChar.addEventListener) {
-          this.ctrlChar.addEventListener(
-            "characteristicvaluechanged",
-            this._boundCtrlHandler
+        if (link !== this._link) return false;
+        this.device = device;
+        this._boundDisconnectHandler = () => {
+          if (link === this._link) this.disconnect();
+        };
+        if (device.addEventListener) {
+          device.addEventListener(
+            "gattserverdisconnected",
+            this._boundDisconnectHandler
           );
         }
-        if (this.ctrlChar.startNotifications) {
-          await this.ctrlChar.startNotifications().catch(() => {});
+        const server = await device.gatt.connect();
+        if (link !== this._link) {
+          if (device !== this.device && device.gatt.connected)
+            device.gatt.disconnect();
+          return false;
         }
-        if (this.ctrlChar.readValue) {
-          const view = await this.ctrlChar.readValue().catch(() => null);
-          if (view) this._ingestStatus(view);
+        this.server = server;
+        const service = await server.getPrimaryService(SERVICE_UUID);
+        if (link !== this._link) return false;
+        const rx = await service.getCharacteristic(RX_UUID);
+        if (link !== this._link) return false;
+        const tx = await service.getCharacteristic(TX_UUID).catch(() => null);
+        if (link !== this._link) return false;
+        const ctrl = await service
+          .getCharacteristic(CTRL_UUID)
+          .catch(() => null);
+        if (link !== this._link) return false;
+        this.rxChar = rx;
+        this.txChar = tx;
+        this.ctrlChar = ctrl;
+        if (ctrl) {
+          this._boundCtrlHandler = (event) => {
+            if (link === this._link && event.target.value)
+              this._ingestStatus(event.target.value);
+          };
+          if (ctrl.addEventListener)
+            ctrl.addEventListener(
+              "characteristicvaluechanged",
+              this._boundCtrlHandler
+            );
+          if (ctrl.startNotifications) {
+            await ctrl.startNotifications().catch(() => {});
+            if (link !== this._link) return false;
+          }
+          if (ctrl.readValue) {
+            const view = await ctrl.readValue().catch(() => null);
+            if (link !== this._link) return false;
+            if (view) this._ingestStatus(view);
+          }
         }
+        this.connected = true;
+        return true;
+      } catch (error) {
+        if (link !== this._link) return false;
+        this.disconnect();
+        throw error;
       }
-
-      this.connected = true;
-      return true;
     }
 
     disconnect() {
@@ -794,7 +808,8 @@
     }
 
     async pfStopAll() {
-      for (let ch = 0; ch < 4; ch++) {
+      const link = this._link;
+      for (let ch = 0; ch < 4 && link === this._link; ch++) {
         const word = pfEncodeComboPwm(ch, false, PF_PWM.FLOAT, PF_PWM.FLOAT);
         await this._enqueueFrame(pfEncodeBleFrame(word, 2));
       }
