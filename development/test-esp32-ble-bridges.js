@@ -151,7 +151,19 @@ function createMockBleBridgeDevice({
     },
   };
 
-  return { device, rxWrites, ctrlWrites, emitTx };
+  return {
+    device,
+    rxWrites,
+    ctrlWrites,
+    emitTx,
+    drop() {
+      device.gatt.connected = false;
+      for (const handler of [...disconnectListeners])
+        handler({ target: device });
+    },
+    listenerCount: () =>
+      txListeners.length + ctrlListeners.length + disconnectListeners.length,
+  };
 }
 
 function loadExtensionFile(filename, extraGlobals = {}) {
@@ -826,3 +838,278 @@ test("powerfunctions: failed discovery releases the connection", async () => {
   assert.equal(a.device.gatt.connected, false);
   assert.equal(extension.device, null);
 });
+
+// Exercise the public connect paths. Each invocation must retire both
+// unfinished discovery and any listeners left on the previous receiver.
+async function bridgeFor(kind, requestDevice) {
+  const files = {
+    ev3: "ev3_universal.js",
+    nxt: "legonxt_transpile_universal.js",
+    rcx: "lego_rcx.js",
+  };
+  const { extension: ext } = loadExtensionFile(files[kind], {
+    navigator: { bluetooth: { requestDevice } },
+  });
+  if (kind === "ev3") {
+    await ext.setMode({ MODE: "esp32ble" });
+    return {
+      ext,
+      connect: () => ext.connect({}),
+      close: () => ext.disconnect(),
+      ready: () => ext.isConnected(),
+    };
+  }
+  if (kind === "nxt") {
+    ext.setConnectionMode({ MODE: "esp32ble" });
+    return {
+      ext,
+      connect: () => ext.connect({}),
+      close: () => ext.peripheral.disconnect(),
+      ready: () => ext.isConnected(),
+    };
+  }
+  return {
+    ext,
+    connect: () => ext.connectBridge({}),
+    close: () => ext.disconnectBridge(),
+    ready: () => ext.isBridgeConnected(),
+  };
+}
+
+function receiver() {
+  // The NXT asks for a firmware version on connection.
+  return createMockBleBridgeDevice({
+    onRxWrite(chunk, reply) {
+      if (chunk[3] === 0x88) reply([7, 0, 2, 0x88, 0, 31, 1, 124, 1]);
+    },
+  });
+}
+
+for (const kind of ["ev3", "nxt", "rcx"]) {
+  test(kind + ": a cancelled chooser cannot open a bridge", async () => {
+    let pick;
+    const bridge = await bridgeFor(
+      kind,
+      () =>
+        new Promise((resolve) => {
+          pick = resolve;
+        })
+    );
+    const a = receiver();
+    const pending = bridge.connect();
+    await bridge.close();
+    pick(a.device);
+    assert.equal(await pending, false);
+    assert.equal(a.device.gatt.connected, false);
+    assert.equal(bridge.ready(), false);
+  });
+
+  test(
+    kind + ": a late discovery failure cannot close the replacement link",
+    async () => {
+      const a = receiver(),
+        b = receiver();
+      let fail, started;
+      const waiting = new Promise((resolve) => {
+        started = resolve;
+      });
+      a.device.gatt.connect = async function () {
+        this.connected = true;
+        return {
+          getPrimaryService: () =>
+            new Promise((resolve, reject) => {
+              fail = reject;
+              started();
+            }),
+        };
+      };
+      const devices = [a.device, b.device];
+      const bridge = await bridgeFor(kind, async () => devices.shift());
+      const old = bridge.connect();
+      await waiting;
+      assert.equal(await bridge.connect(), true);
+      fail(new Error("late discovery"));
+      assert.equal(await old, false);
+      assert.equal(a.device.gatt.connected, false);
+      assert.equal(bridge.ready(), true);
+      await bridge.close();
+      assert.equal(b.device.gatt.connected, false);
+    }
+  );
+
+  test(
+    kind + ": link loss during discovery leaves no listeners or active session",
+    async () => {
+      const a = receiver();
+      let finish, started;
+      const waiting = new Promise((resolve) => {
+        started = resolve;
+      });
+      const original = a.device.gatt.connect.bind(a.device.gatt);
+      a.device.gatt.connect = async () => {
+        const server = await original();
+        const discover = server.getPrimaryService;
+        server.getPrimaryService = (uuid) =>
+          new Promise((resolve) => {
+            finish = () => resolve(discover(uuid));
+            started();
+          });
+        return server;
+      };
+      const bridge = await bridgeFor(kind, async () => a.device);
+      const pending = bridge.connect();
+      await waiting;
+      a.drop();
+      finish();
+      assert.equal(await pending, false);
+      assert.equal(bridge.ready(), false);
+      assert.equal(a.listenerCount(), 0);
+      assert.equal(a.ctrlWrites.length, 0);
+    }
+  );
+
+  test(
+    kind +
+      ": disconnect after setup frees listeners and allows a different mode",
+    async () => {
+      const a = receiver();
+      const bridge = await bridgeFor(kind, async () => a.device);
+      assert.equal(await bridge.connect(), true);
+      await wait(1);
+      a.drop();
+      assert.equal(bridge.ready(), false);
+      assert.equal(a.listenerCount(), 0);
+      if (kind === "nxt")
+        assert.equal(bridge.ext.setConnectionMode({ MODE: "direct" }), true);
+    }
+  );
+}
+
+test("rcx: two simultaneous reporters wait for their own replies", async () => {
+  const a = receiver();
+  const bridge = await bridgeFor("rcx", async () => a.device);
+  await bridge.connect();
+  const { bleBridge: ir, _esp32BridgeProtocol: proto } = bridge.ext;
+  const first = ir.sendCommand(0x10, [], true, 250);
+  const second = ir.sendCommand(0x10, [], true, 250);
+  await wait(1);
+  assert.equal(a.rxWrites.length, 1);
+  a.emitTx(proto.encodeRcxFrame([0xe7]));
+  assert.deepEqual(Array.from(await first), [0xe7]);
+  await wait(1);
+  assert.equal(a.rxWrites.length, 2);
+  a.emitTx(proto.encodeRcxFrame([0xef]));
+  assert.deepEqual(Array.from(await second), [0xef]);
+  await bridge.close();
+});
+
+for (const kind of ["rcx", "nxt"]) {
+  test(
+    kind +
+      ": failed BLE write retires its reporter and the next command still runs",
+    async () => {
+      const a = receiver();
+      const bridge = await bridgeFor(kind, async () => a.device);
+      await bridge.connect();
+      await wait(1);
+      const backend =
+        kind === "rcx"
+          ? bridge.ext.bleBridge
+          : bridge.ext.peripheral._esp32BleBackend;
+      const original = backend.rxChar.writeValueWithoutResponse;
+      backend.rxChar.writeValueWithoutResponse = async () => {
+        throw new Error("failed write");
+      };
+      const send = (reply) =>
+        kind === "rcx"
+          ? backend.sendCommand(0x10, [], reply)
+          : backend.sendTelegram(0x0b, [], reply);
+      await assert.rejects(send(true), /failed write/);
+      if (kind === "rcx") assert.equal(backend._pending, null);
+      else assert.equal(backend.requests.size, 0);
+      backend.rxChar.writeValueWithoutResponse = original;
+      const before = a.rxWrites.length;
+      await send(false);
+      assert.equal(a.rxWrites.length, before + 1);
+      await bridge.close();
+    }
+  );
+}
+
+for (const kind of ["ev3", "nxt", "rcx"]) {
+  test(
+    kind +
+      ": a late GATT connection cannot disconnect a newer session on the same device",
+    async () => {
+      const a = receiver();
+      const bridge = await bridgeFor(kind, async () => a.device);
+      let finish, started;
+      const connecting = new Promise((resolve) => {
+        started = resolve;
+      });
+      const original = a.device.gatt.connect.bind(a.device.gatt);
+      a.device.gatt.connect = () =>
+        new Promise((resolve) => {
+          finish = () => resolve(original());
+          started();
+        });
+      const first = bridge.connect();
+      await connecting;
+      a.device.gatt.connect = original;
+      assert.equal(await bridge.connect(), true);
+      finish();
+      assert.equal(await first, false);
+      assert.equal(a.device.gatt.connected, true);
+      assert.equal(bridge.ready(), true);
+      await bridge.close();
+      assert.equal(a.listenerCount(), 0);
+    }
+  );
+}
+
+for (const kind of ["rcx", "nxt"]) {
+  test(
+    kind +
+      ": disconnect settles both a stalled write and the command waiting behind it",
+    async () => {
+      const a = receiver(),
+        b = receiver();
+      const devices = [a.device, b.device];
+      const bridge = await bridgeFor(kind, async () => devices.shift());
+      await bridge.connect();
+      await wait(1);
+      const backend =
+        kind === "rcx"
+          ? bridge.ext.bleBridge
+          : bridge.ext.peripheral._esp32BleBackend;
+      let started;
+      const writing = new Promise((resolve) => {
+        started = resolve;
+      });
+      backend.rxChar.writeValueWithoutResponse = () =>
+        new Promise(() => started());
+      const send = () =>
+        kind === "rcx"
+          ? bridge.ext.motorOn({ PORTS: "AB", DIR: "forward" })
+          : backend.sendTelegram(4, [], false);
+      const result = Promise.allSettled([send(), send()]);
+      await writing;
+      await bridge.close();
+      await bridge.connect();
+      const states = await Promise.race([result, wait(100).then(() => null)]);
+      assert.ok(
+        states,
+        "a missing write acknowledgment must not hold the project open"
+      );
+      assert.equal(states[0].status, "rejected");
+      assert.match(states[0].reason.message, /Disconnected/);
+      await wait(1);
+      assert.equal(
+        b.rxWrites.length,
+        kind === "rcx" ? 0 : 1,
+        "only the NXT firmware probe is expected"
+      );
+      await bridge.close();
+    }
+  );
+}

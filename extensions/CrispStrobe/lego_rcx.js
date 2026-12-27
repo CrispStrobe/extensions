@@ -734,6 +734,9 @@
 
   class RCXESP32BLEBridge {
     constructor() {
+      // A backend belongs to one connection attempt, including its chooser.
+      this._closed = false;
+      this._writes = new Set();
       this.device = null;
       this.server = null;
       this.rxChar = null;
@@ -746,83 +749,96 @@
       this._rxBuf = new Uint8Array(0);
       this._pending = null;
       this._writeQueue = Promise.resolve();
-      this._boundTxHandler = (e) => this._handleTxNotify(e);
-      this._boundCtrlHandler = (e) => this._handleCtrlNotify(e);
-      this._boundDisconnectHandler = () => this._handleDisconnect();
+      this._boundTxHandler = (event) => {
+        if (this.connected) this._handleTxNotify(event);
+      };
+      this._boundCtrlHandler = (event) => {
+        if (!this._closed) this._handleCtrlNotify(event);
+      };
+      this._boundDisconnectHandler = () => {
+        if (this._closed) return;
+        this.disconnect();
+      };
     }
 
     async connect(options = null) {
-      if (options && options.device) {
-        this.device = options.device;
-      } else {
-        if (typeof navigator === "undefined" || !navigator.bluetooth) {
-          throw new Error("Web Bluetooth is not available in this environment");
+      try {
+        let device = options?.device;
+        if (!device) {
+          if (typeof navigator === "undefined" || !navigator.bluetooth)
+            throw new Error(
+              "Web Bluetooth is not available in this environment"
+            );
+          device = await navigator.bluetooth.requestDevice({
+            filters: [
+              { services: [BW_RCX_ESP32_GATT.SERVICE_UUID] },
+              { namePrefix: "BW-RCX-" },
+            ],
+            optionalServices: [BW_RCX_ESP32_GATT.SERVICE_UUID],
+          });
         }
-        this.device = await navigator.bluetooth.requestDevice({
-          filters: [
-            { services: [BW_RCX_ESP32_GATT.SERVICE_UUID] },
-            { namePrefix: "BW-RCX-" },
-          ],
-          optionalServices: [BW_RCX_ESP32_GATT.SERVICE_UUID],
-        });
-      }
-
-      if (this.device.addEventListener) {
-        this.device.addEventListener(
+        if (this._closed) return false;
+        this.device = device;
+        device.addEventListener?.(
           "gattserverdisconnected",
           this._boundDisconnectHandler
         );
-      }
-      this.server = await this.device.gatt.connect();
-      const service = await this.server.getPrimaryService(
-        BW_RCX_ESP32_GATT.SERVICE_UUID
-      );
-      this.rxChar = await service.getCharacteristic(BW_RCX_ESP32_GATT.RX_UUID);
-      this.txChar = await service.getCharacteristic(BW_RCX_ESP32_GATT.TX_UUID);
-      try {
-        this.ctrlChar = await service.getCharacteristic(
-          BW_RCX_ESP32_GATT.CTRL_UUID
+        const server = await device.gatt.connect();
+        if (this._closed) {
+          if (device.gatt.connected && !this._reusedDevice?.(device))
+            device.gatt.disconnect();
+          return false;
+        }
+        this.server = server;
+        const service = await server.getPrimaryService(
+          BW_RCX_ESP32_GATT.SERVICE_UUID
         );
-      } catch (e) {
-        this.ctrlChar = null;
-      }
-
-      if (this.txChar.addEventListener) {
-        this.txChar.addEventListener(
+        if (this._closed) return false;
+        const rx = await service.getCharacteristic(BW_RCX_ESP32_GATT.RX_UUID);
+        if (this._closed) return false;
+        const tx = await service.getCharacteristic(BW_RCX_ESP32_GATT.TX_UUID);
+        if (this._closed) return false;
+        const ctrl = await service
+          .getCharacteristic(BW_RCX_ESP32_GATT.CTRL_UUID)
+          .catch(() => null);
+        if (this._closed) return false;
+        this.rxChar = rx;
+        this.txChar = tx;
+        this.ctrlChar = ctrl;
+        tx.addEventListener?.(
           "characteristicvaluechanged",
           this._boundTxHandler
         );
-      }
-      if (this.txChar.startNotifications) {
-        await this.txChar.startNotifications();
-      }
-      if (this.ctrlChar) {
-        if (this.ctrlChar.addEventListener) {
-          this.ctrlChar.addEventListener(
+        await tx.startNotifications?.();
+        if (this._closed) return false;
+        if (ctrl) {
+          ctrl.addEventListener?.(
             "characteristicvaluechanged",
             this._boundCtrlHandler
           );
-        }
-        if (this.ctrlChar.startNotifications) {
-          await this.ctrlChar.startNotifications().catch(() => {});
-        }
-        if (this.ctrlChar.readValue) {
-          const view = await this.ctrlChar.readValue().catch(() => null);
+          await ctrl.startNotifications?.().catch(() => {});
+          if (this._closed) return false;
+          const view = await ctrl.readValue?.().catch(() => null);
+          if (this._closed) return false;
           if (view) this._ingestStatus(view);
+          // Suppress the tower's own IR echo before sending the first command.
+          await this._writeChar(
+            ctrl,
+            new Uint8Array([
+              BW_RCX_ESP32_GATT.CTRL_SET_OPTIONS,
+              BW_RCX_ESP32_GATT.OPT_RCX_ECHO_SUPPRESS,
+            ])
+          );
         }
-        // Enable half-duplex 38 kHz IR echo suppression on the ESP32 bridge
-        await this._writeChar(
-          this.ctrlChar,
-          new Uint8Array([
-            BW_RCX_ESP32_GATT.CTRL_SET_OPTIONS,
-            BW_RCX_ESP32_GATT.OPT_RCX_ECHO_SUPPRESS,
-          ])
-        );
-      }
+        if (this._closed) return false;
+        this.connected = true;
 
-      this.connected = true;
-      this._rxBuf = new Uint8Array(0);
-      return true;
+        return true;
+      } catch (error) {
+        if (this._closed) return false;
+        this.disconnect();
+        throw error;
+      }
     }
 
     _ingestStatus(value) {
@@ -844,6 +860,7 @@
       );
       if (bytes.length === 0) return;
 
+      if (!this._pending) return;
       const combined = new Uint8Array(this._rxBuf.length + bytes.length);
       combined.set(this._rxBuf);
       combined.set(bytes, this._rxBuf.length);
@@ -877,21 +894,20 @@
       if (val) this._ingestStatus(val);
     }
 
-    _handleDisconnect() {
-      this.connected = false;
-      if (this._pending) {
-        clearTimeout(this._pending.timer);
-        this._pending.reject(new Error("ESP32 IR bridge disconnected"));
-        this._pending = null;
-      }
-    }
-
     async _writeChar(char, bytes) {
-      if (!char) return;
-      if (typeof char.writeValueWithoutResponse === "function") {
-        await char.writeValueWithoutResponse(bytes);
-      } else if (typeof char.writeValue === "function") {
-        await char.writeValue(bytes);
+      if (this._closed) throw new Error("Disconnected");
+      // Some GATT stacks never settle an outstanding write after link loss.
+      // Keep cancellation callbacks only for the lifetime of actual writes.
+      let cancel;
+      const interrupted = new Promise((resolve, reject) => {
+        cancel = () => reject(new Error("Disconnected"));
+        this._writes.add(cancel);
+      });
+      try {
+        const send = char.writeValueWithoutResponse || char.writeValue;
+        await Promise.race([send.call(char, bytes), interrupted]);
+      } finally {
+        this._writes.delete(cancel);
       }
     }
 
@@ -902,37 +918,44 @@
       timeoutMs = 1500
     ) {
       if (!this.connected || !this.rxChar) return null;
-      const opWithToggle = (opcode & 0xf7) | (this._toggle ? 0x08 : 0x00);
-      this._toggle = !this._toggle;
-      const frame = encodeRcxFrame([opWithToggle, ...params]);
-      const chunks = chunkRcxBytesForBle(frame, this.attMtu);
-
-      const enqueueWrite = () => {
-        this._writeQueue = this._writeQueue.then(async () => {
-          for (const chunk of chunks) {
-            if (!this.connected || !this.rxChar) break;
+      // IR has no transaction ID. Reserve the entire exchange, not just
+      // its writes. A second reporter must never replace the first waiter.
+      const exchange = this._writeQueue.then(async () => {
+        if (this._closed) return null;
+        const opWithToggle = (opcode & 0xf7) | (this._toggle ? 0x08 : 0x00);
+        this._toggle = !this._toggle;
+        const frame = encodeRcxFrame([opWithToggle, ...params]);
+        const write = async () => {
+          for (const chunk of chunkRcxBytesForBle(frame, this.attMtu)) {
+            if (this._closed) return;
             await this._writeChar(this.rxChar, chunk);
           }
+        };
+        if (!expectReply) {
+          await write();
+          return null;
+        }
+        this._rxBuf = new Uint8Array(0);
+        const reply = new Promise((resolve, reject) => {
+          const timer = setTimeout(
+            () => reject(new Error("RCX IR reply timeout")),
+            timeoutMs
+          );
+          this._pending = { resolve, reject, timer };
         });
-        return this._writeQueue;
-      };
-
-      if (!expectReply) {
-        await enqueueWrite();
-        return null;
-      }
-
-      const replyPromise = new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          if (this._pending && this._pending.resolve === resolve) {
+        try {
+          const [payload] = await Promise.all([reply, write()]);
+          return payload;
+        } finally {
+          if (this._pending) {
+            clearTimeout(this._pending.timer);
             this._pending = null;
           }
-          reject(new Error("RCX IR reply timeout"));
-        }, timeoutMs);
-        this._pending = { resolve, reject, timer };
+        }
       });
-      await enqueueWrite();
-      return await replyPromise;
+      // Report a write failure to its caller without poisoning later commands.
+      this._writeQueue = exchange.catch(() => {});
+      return await exchange;
     }
 
     async ping() {
@@ -941,6 +964,10 @@
     }
 
     disconnect() {
+      if (this._closed) return;
+      this._closed = true;
+      for (const cancel of this._writes) cancel();
+      this._writes.clear();
       this.connected = false;
       if (this._pending) {
         clearTimeout(this._pending.timer);
@@ -974,6 +1001,7 @@
       this.rxChar = null;
       this.txChar = null;
       this.ctrlChar = null;
+      this.lastStatus = null;
       this.server = null;
       this.device = null;
     }
@@ -1628,10 +1656,12 @@
 
     async connectBridge(options) {
       this.lastError_ = "";
+      this.bleBridge.disconnect();
+      const bridge = new RCXESP32BLEBridge();
+      this.bleBridge = bridge;
+      bridge._reusedDevice = (device) => this.bleBridge.device === device;
       try {
-        return await this.bleBridge.connect(
-          options && options.device ? options : null
-        );
+        return await bridge.connect(options && options.device ? options : null);
       } catch (error) {
         this.lastError_ = `ESP32 IR bridge connect failed: ${error && error.message}`;
         return false;
@@ -1679,12 +1709,11 @@
       if (!this.bleBridge.isConnected()) return;
       const mask = portsToRcxMask(args && args.PORTS);
       const isRev = String(args && args.DIR) === "reverse";
-      await this.bleBridge.sendCommand(RCX_OPCODE.SET_MOTOR_DIR, [
+      const bridge = this.bleBridge;
+      await bridge.sendCommand(RCX_OPCODE.SET_MOTOR_DIR, [
         (isRev ? 0x00 : 0x80) | mask,
       ]);
-      await this.bleBridge.sendCommand(RCX_OPCODE.SET_MOTOR_ON_OFF, [
-        0x80 | mask,
-      ]);
+      await bridge.sendCommand(RCX_OPCODE.SET_MOTOR_ON_OFF, [0x80 | mask]);
     }
 
     motorOnFor() {}
